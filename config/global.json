@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "revision": 11,
+  "mode": "live",
+  "risk": {
+    "daily_loss_pct": 0.5,
+    "day_timezone": "Europe/Prague"
+  },
+  "approved_terminals": [
+    "C:\\Program Files\\MetaTrader 5\\terminal64.exe",
+    "C:\\Program Files\\MetaTrader 5 - Profile 2\\terminal64.exe"
+  ]
+}

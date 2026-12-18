@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "id": "00000000000000000000000000000001",
+  "name": "Terminal MT5 mẫu",
+  "terminal_path": "C:\\MT5-A\\terminal64.exe",
+  "data_path": "C:\\MT5-Data-A",
+  "login": 123456,
+  "server": "Example-Demo",
+  "currency": "USD",
+  "currency_digits": 2,
+  "account_mode": "unknown",
+  "execution_mode": "live",
+  "program": "unverified",
+  "stage": "unverified",
+  "original_capital": null,
+  "risk_policy_version": 1,
+  "mappings": {},
+  "allocations": []
+}

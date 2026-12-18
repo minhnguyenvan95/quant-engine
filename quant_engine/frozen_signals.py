@@ -1,0 +1,166 @@
+"""Read declarative signal graphs from compatible frozen exports."""
+
+import ast
+from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import sha256
+from math import isfinite
+
+import numpy as np
+import pandas as pd
+
+import trading_portfolio as alpha
+
+from .artifacts import BUNDLED_PATH, METADATA_KEYS, _metadata_literal, read_artifact
+from .market import utc_minute, validate_m1
+
+
+def _template(module):
+    varying = METADATA_KEYS | {"EDGE_FUNCTIONS"}
+    return [
+        ast.dump(node) for node in module.body
+        if not (
+            isinstance(node, ast.FunctionDef) and node.name.startswith("edge_")
+            or isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id in varying
+        )
+    ]
+
+
+@lru_cache(maxsize=1)
+def _installed_template():
+    return _template(ast.parse(BUNDLED_PATH.read_bytes()))
+
+
+_EDGE_SIGNATURE = ast.dump(ast.parse("def edge(runtime): pass").body[0].args)
+
+
+@dataclass(frozen=True)
+class _Edge:
+    kind: str
+    definition: str | dict
+    parents: tuple[str, ...] = ()
+    minutes: int = 0
+
+
+def _call(node, name, count):
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == name
+            and not node.keywords and len(node.args) == count)
+
+
+def _edge(node, parents):
+    if (node.decorator_list or node.returns is not None or getattr(node, "type_params", ())
+            or ast.dump(node.args) != _EDGE_SIGNATURE or len(node.body) != 1
+            or not isinstance(node.body[0], ast.Return)):
+        raise ValueError("Unsupported frozen edge declaration")
+    call = node.body[0].value
+    if _call(call, "runtime.signal_state", 2):
+        code, minutes = call.args
+        if (parents or not isinstance(code, ast.Constant) or not isinstance(code.value, str)
+                or len(code.value) > 16_384 or not isinstance(minutes, ast.Constant)
+                or type(minutes.value) is not int or not 1 <= minutes.value <= 1440):
+            raise ValueError("Invalid frozen signal")
+        return _Edge("signal", code.value, minutes=minutes.value)
+
+    if _call(call, "runtime.composite_state", 2):
+        definition, arguments = call.args
+        definition = _metadata_literal(definition)
+        if definition.get("operator") not in alpha.OPERATORS or definition.get("semantics_version") != 1:
+            raise ValueError("Unsupported composite operator")
+        kind = "composite"
+    elif _call(call, "combine_positions", 2):
+        arguments, definition = call.args
+        if not isinstance(definition, ast.Constant) or definition.value not in ("vote", "consensus"):
+            raise ValueError("Unsupported position vote")
+        definition, kind = definition.value, "vote"
+    else:
+        raise ValueError("Unsupported frozen edge expression")
+    if (not parents or not isinstance(arguments, ast.List) or len(arguments.elts) != len(parents)
+            or any(not _call(arg, "runtime.evaluate", 1) or not isinstance(arg.args[0], ast.Name)
+                   or arg.args[0].id != "edge_" + parent for arg, parent in zip(arguments.elts, parents))):
+        raise ValueError("Frozen edge inputs do not match the portfolio graph")
+    return _Edge(kind, definition, tuple(parents))
+
+
+class _GraphRuntime(alpha._SignalRuntime):
+    def __init__(self, bars, edges):
+        super().__init__(bars, ())
+        self.edges = edges
+
+    def get(self, edge_id):
+        if edge_id not in self.states:
+            edge = self.edges[edge_id]
+            if edge.kind == "signal":
+                state = self.signal_state(edge.definition, edge.minutes)
+            else:
+                states = [self.get(parent) for parent in edge.parents]
+                state = (self.composite_state(edge.definition, states) if edge.kind == "composite"
+                         else alpha.combine_positions(states, edge.definition))
+            self.states[edge_id] = state
+        return self.states[edge_id]
+
+
+@dataclass(frozen=True)
+class FrozenSignals:
+    plan: dict
+    edges: dict
+
+    def verify_development(self, archive, metadata):
+        verification = metadata["VERIFICATION"]
+        boundaries = metadata["RESEARCH_ENVIRONMENT"]["boundaries_utc"]
+        stop = utc_minute(boundaries["validation_start"])
+        prefix = archive.loc[(archive.index >= alpha.INCEPTION) & (archive.index < stop)]
+        bars, _ = alpha.tradable_bars(prefix)
+        target, _ = alpha.plan_exposures(self.plan, _GraphRuntime(bars, self.edges), bars)
+        actual = sha256(np.ascontiguousarray(target, dtype="<f8")).hexdigest()
+        if actual != verification.get("development_target_sha256"):
+            raise ValueError("The M1 archive did not reproduce the frozen development signals.")
+        return len(target)
+
+    def target(self, completed_m1, *, as_of_open, allocated_equity):
+        raw = validate_m1(completed_m1)
+        stamp, equity = utc_minute(as_of_open), float(allocated_equity)
+        if not isfinite(equity) or equity < 0 or stamp <= raw.index[-1]:
+            raise ValueError("Invalid signal budget or completed M1 history")
+        close = raw["close"].iloc[-1]
+        marker = pd.DataFrame([[close] * 4 + [0.] * 3], index=[stamp], columns=list(alpha.FIELDS))
+        bars, _ = alpha.tradable_bars(pd.concat([raw.loc[raw.index >= alpha.INCEPTION], marker]))
+        net, gross = alpha.plan_exposures(self.plan, _GraphRuntime(bars, self.edges), bars)
+        net, gross = float(net[-1]), float(gross[-1])
+        if not isfinite(net) or not isfinite(gross) or not 0 <= gross <= 1 + 1e-12 or abs(net) > gross + 1e-12:
+            raise ValueError("Invalid frozen signal exposure")
+        return {"open_utc": stamp, "net_target": net, "gross_target": gross,
+                "allocated_equity": equity, "target_notional": net * equity}
+
+
+@lru_cache(maxsize=16)
+def load_frozen_signals(source: bytes):
+    artifact = read_artifact(source)
+    module = ast.parse(source)
+    graph = artifact.metadata.get("EDGE_GRAPH", {})
+    if _template(module) != _installed_template() or not graph:
+        raise ValueError("Unsupported frozen portfolio template")
+    nodes = graph["nodes"]
+    definitions = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name.startswith("edge_")]
+    if not 0 < len(nodes) <= 64 or len(definitions) != len(nodes):
+        raise ValueError("Unexpected frozen portfolio edges")
+    edges = {}
+    for node in definitions:
+        edge_id = node.name.removeprefix("edge_")
+        if edge_id not in nodes or edge_id in edges:
+            raise ValueError("Unknown or duplicate frozen edge")
+        edges[edge_id] = _edge(node, nodes[edge_id]["parents"])
+    plan = artifact.metadata["FROZEN_PLAN"]
+    alpha.plan_weights(plan)
+    if any(root not in graph["dispatch"] for root in plan["run_ids"]):
+        raise ValueError("Missing portfolio dispatch for a root edge")
+    return FrozenSignals(plan, edges)
+
+
+@lru_cache(maxsize=32)
+def supports_frozen_signals(source: bytes) -> bool:
+    try:
+        load_frozen_signals(source)
+    except (ValueError, TypeError, SyntaxError, KeyError, RecursionError, OverflowError):
+        return False
+    return True

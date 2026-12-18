@@ -1,0 +1,223 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+
+const [browserPath, python = "python", ...browserOptions] = process.argv.slice(2);
+if (!browserPath) throw new Error("Pass a Chromium or Edge executable as the first argument.");
+const work = await mkdtemp(join(tmpdir(), "quant-engine-browser-"));
+const profile = join(work, "profile");
+const children = [];
+let socket;
+let browserOutput = "";
+
+function start(command, args) {
+  const child = spawn(command, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(child);
+  child.stderr.on("data", () => {});
+  return child;
+}
+
+async function until(check) {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    const result = await check();
+    if (result) return result;
+    await setTimeout(100);
+  }
+  throw new Error("Timed out waiting for the browser or application.");
+}
+
+try {
+  const app = start(python, ["-m", "quant_engine", "--port", "0", "--database", join(work, "smoke.sqlite3")]);
+  let appOutput = "";
+  app.stdout.on("data", (chunk) => { appOutput += chunk.toString(); });
+  const address = await until(() => appOutput.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]);
+  const browser = start(browserPath, [
+    "--headless=new", "--disable-gpu", "--no-first-run", "--disable-background-networking",
+    "--remote-debugging-port=0", "--user-data-dir=" + profile, ...browserOptions, "about:blank",
+  ]);
+  browser.stderr.on("data", (chunk) => { browserOutput = (browserOutput + chunk.toString()).slice(-3000); });
+  const port = await until(async () => {
+    try {
+      return Number((await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]);
+    } catch {
+      return null;
+    }
+  });
+  const targets = await (await fetch("http://127.0.0.1:" + port + "/json/list", {
+    signal: AbortSignal.timeout(8000),
+  })).json();
+  socket = new WebSocket(targets.find((target) => target.type === "page").webSocketDebuggerUrl);
+  await once(socket, "open", { signal: AbortSignal.timeout(8000) });
+  const pending = new Map();
+  const errors = [];
+  let serial = 0;
+  socket.addEventListener("message", ({ data }) => {
+    const response = JSON.parse(data);
+    if (response.method === "Runtime.exceptionThrown") errors.push(response.params.exceptionDetails.text);
+    const handler = pending.get(response.id);
+    if (handler) {
+      pending.delete(response.id);
+      if (response.error) handler.reject(new Error(response.error.message));
+      else handler.resolve(response.result);
+    }
+  });
+  function send(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = ++serial;
+      setTimeout(8000, undefined, { ref: false }).then(() => {
+        if (pending.delete(id)) reject(new Error("Browser command timed out: " + method));
+      });
+      pending.set(id, { resolve, reject });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async function evaluate(expression) {
+    const result = await send("Runtime.evaluate", { expression, returnByValue: true });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
+    return result.result.value;
+  }
+  await send("Runtime.enable");
+  const apiPost = async (path, data) => {
+    const response = await fetch(address + path, { method: "POST",
+      headers: { "X-Quant-Engine": "1", "Content-Type": "application/json" }, body: JSON.stringify(data),
+    });
+    assert.ok(response.ok);
+    return response.json();
+  };
+  const second = await apiPost("/api/accounts", { name: "Second simulation", initial_equity: 100_000, symbol: "US100.cash" });
+  const [portfolio] = await (await fetch(address + "/api/portfolios")).json();
+  await apiPost(`/api/accounts/${second.id}/allocations`, {
+    sha256: portfolio.sha256, seed_budget: 1500, enabled: true, revision: 1,
+  });
+  await send("Page.navigate", { url: address });
+  await until(() => evaluate("document.querySelector('#account-title')?.textContent"));
+  assert.equal(await evaluate("document.documentElement.lang"), "en");
+  await evaluate("document.querySelector('#advance-one').click()");
+  await until(() => evaluate("!document.querySelector('#equity-chart').hidden && document.querySelector('#market-state').textContent.includes('UTC')"));
+  assert.match(await evaluate("document.querySelector('#equity-chart').previousElementSibling.textContent"), /USD/);
+  assert.match(await evaluate("document.querySelector('#drawdown-chart:not([hidden])').previousElementSibling.textContent"), /%/);
+  await evaluate("document.querySelector('[data-page=fills]').click()");
+  await until(() => evaluate("Boolean(document.querySelector('#fill-list tbody tr'))"));
+  await evaluate("document.querySelector('[data-page=portfolios]').click()");
+  assert.equal(await evaluate("document.querySelector('.account-select').hidden"), true);
+  await until(() => evaluate("document.querySelectorAll('.portfolio-account-row').length === 2"));
+  const secondRow = `.portfolio-account-row[data-account-id="${second.id}"]`;
+  assert.match(await evaluate(`document.querySelector(${JSON.stringify(secondRow)}).textContent`), /1,500\.00 USD/);
+  const secondSwitch = `${secondRow} [role="switch"]`;
+  await evaluate(`document.querySelector(${JSON.stringify(secondSwitch)}).click()`);
+  await until(() => evaluate(`document.querySelector(${JSON.stringify(secondSwitch)}).getAttribute('aria-checked') === 'false'`));
+  assert.equal(await evaluate(`document.querySelector('.portfolio-account-row [role="switch"]').getAttribute('aria-checked')`), "true");
+  await evaluate(`Array.from(document.querySelectorAll('#portfolio-list button'))
+    .find((control) => control.textContent === 'View Portfolio').click()`);
+  await until(() => evaluate("document.querySelector('#portfolio-detail').open"));
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 2, y: 2, button: "left", clickCount: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 2, y: 2, button: "left", clickCount: 1 });
+  assert.equal(await evaluate("document.querySelector('#portfolio-detail').open"), true);
+  assert.equal(await evaluate("document.querySelector('#portfolio-detail svg.portfolio-graph').getAttribute('role')"), "img");
+  assert.equal(await evaluate("document.querySelector('#portfolio-detail form select') === null"), true);
+  assert.equal(await evaluate("document.querySelectorAll('#portfolio-detail [role=switch]').length"), 2);
+  assert.equal(await evaluate("document.querySelectorAll('#portfolio-detail input[type=checkbox]').length"), 0);
+  assert.equal(await evaluate("document.querySelector('#portfolio-detail').textContent.includes('SHA-256')"), false);
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#portfolio-detail tbody tr'),
+    (row) => row.cells[0].textContent)`), ["Development", "Validation", "Full History"]);
+  assert.equal(await evaluate("document.querySelector('#portfolio-list .portfolio-card').getAttribute('role')"), "button");
+  await evaluate(`document.querySelector('[aria-label="Zoom in"]').click()`);
+  assert.equal(await evaluate("document.querySelector('.portfolio-zoom-value').textContent"), "125%");
+  assert.equal(await evaluate(`(() => {
+    const viewport = document.querySelector('.portfolio-diagram-viewport');
+    return viewport.scrollWidth > viewport.clientWidth;
+  })()`), true);
+  const drag = await evaluate(`(() => {
+    const viewport = document.querySelector('.portfolio-diagram-viewport');
+    viewport.scrollIntoView({ block: 'center', behavior: 'instant' });
+    viewport.scrollLeft = 0;
+    const bounds = viewport.getBoundingClientRect();
+    const x = Math.floor(bounds.left + Math.min(180, viewport.clientWidth / 2));
+    const y = Math.max(12, Math.floor(bounds.top + Math.min(30, viewport.clientHeight / 2)));
+    if (!viewport.contains(document.elementFromPoint(x, y))) throw new Error("Diagram is outside the pointer viewport");
+    return { x, y,
+      left: viewport.scrollLeft };
+  })()`);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: drag.x, y: drag.y });
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: drag.x, y: drag.y, button: "left", buttons: 1, clickCount: 1 });
+  await until(() => evaluate("document.querySelector('.portfolio-diagram-viewport').classList.contains('is-dragging')"));
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: drag.x - 45, y: drag.y, buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: drag.x - 45, y: drag.y, button: "left", clickCount: 1 });
+  await until(() => evaluate(`document.querySelector('.portfolio-diagram-viewport').scrollLeft > ${drag.left}`));
+  await evaluate(`Array.from(document.querySelectorAll('.portfolio-zoom-toolbar button'))
+    .find((control) => control.textContent === 'Fit to Width').click()`);
+  assert.equal(await evaluate("document.querySelector('.portfolio-zoom-value').textContent"), "100%");
+  await evaluate(`{
+    document.querySelector('#portfolio-detail .panel-heading button').click();
+    const confirm = window.confirm;
+    window.confirm = () => true;
+    Array.from(document.querySelectorAll('.portfolio-card button'))
+      .find((control) => control.textContent === 'Delete Portfolio').click();
+    window.confirm = confirm;
+  }`);
+  await until(() => evaluate("document.querySelector('#status').textContent.includes('Portfolio deleted')"));
+  assert.deepEqual(await (await fetch(address + "/api/portfolios")).json(), []);
+  await evaluate("document.querySelector('[data-page=accounts]').click()");
+  assert.equal(await evaluate("document.querySelector('.account-select').hidden"), true);
+  await evaluate("document.querySelector('[data-page=usage]').click()");
+  await until(() => evaluate("document.querySelector('#usage-metrics').textContent.includes('Trade Attempts Today')"));
+  assert.equal(await evaluate("document.querySelectorAll('#usage-chart [role=meter]').length"), 25);
+  assert.equal(await evaluate(`(() => {
+    const chart = document.querySelector('#usage-chart');
+    const bounds = chart.getBoundingClientRect();
+    return Array.from(chart.querySelectorAll('.usage-bar-track, .usage-bar span'))
+      .every((item) => item.getBoundingClientRect().bottom <= bounds.bottom);
+  })()`), true);
+  await evaluate("document.querySelector('[data-page=risk]').click(); document.querySelector('#risk-form button').click()");
+  await until(() => evaluate("document.querySelector('#status').textContent.includes('Risk limits saved')"));
+  await evaluate("document.querySelector('[data-page=replay]').click(); document.querySelector('#replay-form button').click()");
+  assert.equal(await evaluate("document.querySelector('.account-select').hidden"), true);
+  await until(() => evaluate("!document.querySelector('#replay-result').hidden"));
+  assert.match(await evaluate("document.querySelector('#replay-metrics').textContent"), /Final Equity/);
+  assert.match(await evaluate("document.querySelector('#replay-chart:not([hidden])').previousElementSibling.textContent"), /USD/);
+  assert.match(await evaluate("document.querySelector('#replay-drawdown-chart:not([hidden])').previousElementSibling.textContent"), /%/);
+  await send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Bangkok" });
+  await evaluate(`{
+    const fetchOriginal = window.fetch;
+    window.fetch = (url, init) => {
+      if (url !== "/api/replay/profile") return fetchOriginal(url, init);
+      window.fetch = fetchOriginal;
+      window.replayRequest = JSON.parse(init.body);
+      return Promise.resolve(new Response(JSON.stringify(state.replay)));
+    };
+    state.profiles = [{ id: "replay-test", name: "MT5" }];
+    configureReplay("profile", "replay-test");
+    const form = document.querySelector('#replay-form');
+    form.elements.start_local.value = "2026-12-01T22:26";
+    form.elements.end_local.value = "2026-12-17T22:26";
+    form.requestSubmit(form.querySelector('button'));
+  }`);
+  const replayRequest = await until(() => evaluate("window.replayRequest"));
+  assert.equal(replayRequest.start_utc, "2026-12-01T15:26:00.000Z");
+  assert.equal(replayRequest.end_utc, "2026-12-17T15:26:00.000Z");
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await evaluate("document.querySelector('[data-page=overview]').click()");
+  assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
+  assert.deepEqual(errors, []);
+  console.log("English UI smoke test passed.");
+} catch (error) {
+  if (browserOutput) console.error(browserOutput);
+  throw error;
+} finally {
+  socket?.close();
+  for (const child of children.reverse()) {
+    if (child.exitCode === null) {
+      const exited = once(child, "exit");
+      child.kill();
+      await Promise.race([exited, setTimeout(2000)]);
+    }
+  }
+  const resolved = await realpath(work);
+  if (dirname(resolved) === await realpath(tmpdir()) && basename(resolved).startsWith("quant-engine-browser-")) {
+    await rm(resolved, { force: true, recursive: true, maxRetries: 2 }).catch(() => {});
+  }
+}

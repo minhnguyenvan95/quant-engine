@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#112b33">
+  <title>Quant Engine · Trading Workspace</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span><strong>Quant Engine</strong></div>
+    <nav aria-label="Main navigation">
+      <button type="button" data-page="overview" aria-current="page">Overview</button>
+      <button type="button" data-page="accounts">Accounts</button>
+      <button type="button" data-page="portfolios">Portfolios</button>
+      <button type="button" data-page="fills">Trade History</button>
+      <button type="button" data-page="risk">Risk Management</button>
+      <button type="button" data-page="blackouts">Trading Blackouts</button>
+      <button type="button" data-page="usage">MT5 Usage</button>
+      <button type="button" data-page="replay">Historical Replay</button>
+    </nav>
+    <div class="sidebar-foot"><span class="dot"></span> <span id="workspace-mode">Quant Engine</span></div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <div><span class="eyebrow">WORKSPACE</span><h1 id="page-title">Overview</h1></div>
+      <label class="account-select">Account<select id="account"></select></label>
+    </header>
+    <p id="status" role="status" hidden></p>
+    <section id="overview" class="page" hidden>
+      <div class="intro">
+        <div><h2 id="account-title"></h2><p id="market-state" class="muted"></p></div>
+        <div class="actions">
+          <button type="button" id="advance-one" class="secondary">Advance 1 minute</button>
+          <button type="button" id="advance-many">Advance 15 minutes</button>
+        </div>
+      </div>
+      <div id="overview-metrics" class="metrics"></div>
+      <div class="chart-grid">
+        <article class="panel">
+          <h2>Equity</h2>
+          <p class="chart-value" hidden></p>
+          <canvas id="equity-chart" aria-label="Simulated equity chart" role="img" tabindex="0" hidden></canvas>
+        </article>
+        <article class="panel chart-drawdown">
+          <h2>Drawdown</h2>
+          <p class="chart-value" hidden></p>
+          <canvas id="drawdown-chart" aria-label="Simulated drawdown chart" role="img" tabindex="0" hidden></canvas>
+        </article>
+      </div>
+      <p id="chart-empty" class="muted">Advance the simulation to update the charts.</p>
+      <article class="panel">
+        <div class="panel-heading"><h2>Daily Loss Limit</h2><span id="lock-state" class="badge"></span></div>
+        <progress id="daily-progress" max="100" value="0" aria-label="Daily loss limit used"></progress>
+        <dl id="risk-overview" class="details"></dl>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><h2>Capital Allocation</h2><button type="button" class="secondary" data-page="portfolios">Manage Portfolios</button></div>
+        <div id="allocation-summary"></div>
+        <p class="muted">The simulator runs the built-in portfolio when its allocation is funded and enabled.</p>
+      </article>
+    </section>
+    <section id="live-overview" class="page" aria-label="MT5 Overview" hidden>
+      <div class="intro">
+        <div>
+          <h2 id="live-title"></h2>
+          <p id="live-identity" class="muted"></p>
+        </div>
+        <div class="actions live-actions">
+          <span id="live-mode" class="badge"></span>
+          <button type="button" class="secondary" id="live-refresh">Refresh</button>
+        </div>
+      </div>
+      <p id="live-source" class="source-banner" role="status"></p>
+      <div id="live-metrics" class="metrics"></div>
+      <form class="panel" id="live-trade-form">
+        <h2>MT5 Market Order</h2>
+        <div class="form-row">
+          <label>Symbol<input name="symbol" maxlength="32" placeholder="US100.cash" required></label>
+          <label>Side<select name="side"><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
+          <label>Volume (lots)<input name="volume" type="number" step="any" required></label>
+        </div>
+        <p id="live-trade-status" class="muted" role="status"></p>
+        <button type="submit" disabled>Review Market Order</button>
+      </form>
+      <div class="chart-grid">
+        <article class="panel">
+          <h2>Recorded Equity</h2>
+          <p class="chart-value" hidden></p>
+          <canvas id="live-equity-chart" aria-label="Live MT5 equity chart" role="img" tabindex="0" hidden></canvas>
+        </article>
+        <article class="panel chart-drawdown">
+          <h2>Recorded Drawdown</h2>
+          <p class="chart-value" hidden></p>
+          <canvas id="live-drawdown-chart" aria-label="Drawdown based on MT5 equity samples" role="img" tabindex="0" hidden></canvas>
+        </article>
+      </div>
+      <p id="live-chart-empty" class="muted">No MT5 equity samples yet.</p>
+      <article class="panel">
+        <div class="panel-heading"><h2>Capital Allocation</h2><button type="button" class="secondary" data-page="portfolios">Manage Portfolios</button></div>
+        <div id="live-allocation-summary"></div>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><h2>Open Positions</h2><span id="live-position-count" class="badge" hidden></span></div>
+        <div id="live-positions"></div>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><h2>Pending Orders</h2><span id="live-order-count" class="badge" hidden></span></div>
+        <div id="live-orders"></div>
+      </article>
+    </section>
+    <section id="accounts" class="page" hidden>
+      <article class="panel"><h2>MT5 Profiles</h2><div id="profiles-list"></div></article>
+      <div id="account-forms" class="split forms">
+        <form class="panel" id="account-form">
+          <h2>Create Simulation Account</h2>
+          <label>Account name<input name="name" maxlength="80" required></label>
+          <label>Initial equity (USD)<input name="initial_equity" type="number" min="1" step="0.01" value="100000" required></label>
+          <label>Symbol<input name="symbol" maxlength="40" value="US100.cash" required></label>
+          <button>Create Account</button>
+        </form>
+        <form class="panel" id="profile-form">
+          <h2>Add MT5 Profile</h2>
+          <label>Profile name<input name="name" maxlength="80" required></label>
+          <label>Terminal path<input name="terminal_path" placeholder="C:\MT5\terminal64.exe" required></label>
+          <button type="button" class="secondary" id="profile-probe">Detect MT5 Account</button>
+          <label>MT5 data directory<input name="data_path" placeholder="C:\MT5-Data"></label>
+          <div class="form-row">
+            <label>Login<input name="login" type="number" min="1" required></label>
+            <label>Server<input name="server" required></label>
+          </div>
+          <button>Save Profile</button>
+        </form>
+      </div>
+    </section>
+    <section id="portfolios" class="page" hidden>
+      <article class="panel">
+        <div class="panel-heading">
+          <h2>Portfolios</h2>
+          <label class="file-button">Import Python File<input id="portfolio-import" type="file" accept=".py"></label>
+        </div>
+        <div id="portfolio-list"></div>
+      </article>
+      <dialog id="portfolio-detail" class="panel portfolio-dialog"></dialog>
+    </section>
+    <section id="fills" class="page" hidden>
+      <article class="panel">
+        <div class="panel-heading"><h2 id="fill-heading">Simulated Fills</h2><span id="fill-time-source" class="badge">UTC</span></div>
+        <p id="fill-source" class="source-banner" hidden></p>
+        <div id="live-fill-filters" class="trade-filters" hidden>
+          <label>Symbol, ticket, or portfolio<input id="live-fill-search" type="search" placeholder="Search trades"></label>
+          <label>Side<select id="live-fill-side"><option value="">All</option><option value="0">Buy</option><option value="1">Sell</option><option value="other">Adjustments and fees</option></select></label>
+          <label>From date (MT5)<input id="live-fill-start" type="date"></label>
+          <label>To date (MT5)<input id="live-fill-end" type="date"></label>
+        </div>
+        <div id="fill-list"></div>
+        <div id="live-fill-navigation" class="trade-filters" hidden></div>
+      </article>
+    </section>
+    <section id="live-risk" class="page" aria-label="MT5 Risk" hidden>
+      <article class="panel">
+        <div class="panel-heading"><h2>MT5 Account Margin</h2></div>
+        <p id="risk-live-source" class="source-banner"></p>
+        <dl id="live-risk-balances" class="details"></dl>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><h2>Account Protection</h2><span id="live-risk-phase" class="badge"></span></div>
+        <dl id="live-daily-risk" class="details"></dl>
+        <p id="live-risk-readiness" class="muted"></p>
+      </article>
+      <form class="panel settings" id="global-risk-form" hidden>
+        <h2>Workspace Daily Loss Policy</h2>
+        <div class="form-row">
+          <label>Daily loss limit (%)<input name="daily_loss_pct" type="number" min="0.01" max="99.99" step="0.01" required></label>
+          <label>Risk reset time zone<input name="day_timezone" required></label>
+        </div>
+        <button>Save Policy</button>
+      </form>
+    </section>
+    <section id="risk" class="page" hidden>
+      <form class="panel settings" id="risk-form">
+        <h2>Simulation Risk Limits</h2>
+        <div class="form-row">
+          <label>Daily loss limit (%)<input name="daily_loss_pct" type="number" min="0.01" max="99.99" step="0.01" required></label>
+          <label>Maximum drawdown (%)<input name="max_drawdown_pct" type="number" min="0.01" max="99.99" step="0.01" required></label>
+        </div>
+        <div class="form-row">
+          <label>Maximum exposure (multiple)<input name="max_exposure" type="number" min="0.01" step="0.01" required></label>
+          <label>Initial margin (%)<input name="initial_margin" type="number" min="0.01" max="100" step="0.01" required></label>
+        </div>
+        <div class="form-row">
+          <label>Margin budget (%)<input name="margin_budget" type="number" min="0.01" max="100" step="0.01" required></label>
+          <label>Risk reset time zone<input name="day_timezone" required></label>
+        </div>
+        <button>Save Limits</button>
+      </form>
+    </section>
+    <section id="usage" class="page" hidden>
+      <div class="intro">
+        <div><h2>MT5 Usage</h2><p id="usage-period" class="muted">Loading usage…</p></div>
+        <button type="button" id="usage-refresh" class="secondary">Refresh</button>
+      </div>
+      <div id="usage-metrics" class="metrics"></div>
+      <article class="panel">
+        <h2>FTMO CFD References by Account</h2>
+        <p class="muted">Trade attempts count this engine's <code>order_send</code> calls, including unconfirmed or rejected attempts. They are an estimate for comparison with 2,000 server requests per day. MT5, other EAs, and broker-side counts are outside this meter.</p>
+        <div id="usage-accounts"></div>
+        <p class="muted usage-note">Pending orders use the latest cached order list. Positions opened are an estimate from distinct opening position IDs in cached history. <a href="https://ftmo.com/en/forbidden-trading-practices/" target="_blank" rel="noopener noreferrer">FTMO trading practices</a> · <a href="https://ftmo.com/en/faq/which-instruments-can-i-trade-and-what-strategies-am-i-allowed-to-use/" target="_blank" rel="noopener noreferrer">FTMO account references</a></p>
+      </article>
+      <article class="panel">
+        <div class="panel-heading">
+          <h2>Calls by Hour</h2>
+          <label>Account<select id="usage-account"></select></label>
+        </div>
+        <div id="usage-chart" class="usage-chart" role="group" aria-label="MT5 API calls by hour"></div>
+        <p class="muted usage-note">Last 24 hours, grouped in UTC. The first and current hours may be partial.</p>
+      </article>
+      <article class="panel">
+        <h2>Call Breakdown</h2>
+        <div id="usage-methods"></div>
+      </article>
+      <article class="panel">
+        <h2>Trade Return Codes</h2>
+        <div id="usage-retcodes"></div>
+      </article>
+      <article class="panel">
+        <h2>Worker, Cache and Latency Metrics</h2>
+        <div id="usage-infrastructure"></div>
+      </article>
+    </section>
+    <section id="blackouts" class="page" hidden>
+      <article class="panel">
+        <div class="panel-heading">
+          <div><h2>Trading Blackouts</h2><p id="blackout-status" class="muted" role="status"></p></div>
+          <button type="button" class="secondary" id="blackout-mode" role="switch" aria-checked="false">Use manual schedule</button>
+        </div>
+        <form class="allocation-form" id="blackout-form">
+          <label>Event<input name="label" maxlength="120" placeholder="Optional event name"></label>
+          <label>Event time <small id="blackout-timezone"></small><input name="event" type="datetime-local" required></label>
+          <label>Minutes before<input name="before_minutes" type="number" min="0" max="10080" value="2" required></label>
+          <label>Minutes after<input name="after_minutes" type="number" min="0" max="10080" value="2" required></label>
+          <button type="submit" id="blackout-save">Add blackout</button>
+          <button type="button" class="secondary" id="blackout-cancel" hidden>Cancel edit</button>
+        </form>
+        <div id="blackout-list"></div>
+      </article>
+    </section>
+    <section id="replay" class="page" hidden>
+      <form class="panel settings" id="replay-form">
+        <h2>Run Historical Replay</h2>
+        <div class="form-row">
+          <label>Initial equity (USD)<input name="initial_equity" type="number" min="1" step="0.01" value="100000" required></label>
+          <label>MT5 data time zone<input name="timezone" value="Europe/Helsinki" required></label>
+        </div>
+        <label>Data source
+          <select id="replay-source" name="source">
+            <option value="demo">Sample Data</option>
+            <option value="upload">MT5 M1 export file</option>
+            <option value="profile">MT5 Terminal History</option>
+          </select>
+        </label>
+        <label id="replay-upload" hidden>M1 data<input name="data" type="file" accept=".tsv,.csv,.txt"></label>
+        <div id="replay-profile" hidden>
+          <div class="form-row">
+            <label>MT5 profile<select name="profile_id" id="replay-profile-select"></select></label>
+            <label>Symbol<input name="symbol" value="US100.cash"></label>
+          </div>
+          <div class="form-row">
+            <label>Start (local time)<input name="start_local" type="datetime-local"></label>
+            <label>End (local time)<input name="end_local" type="datetime-local"></label>
+          </div>
+        </div>
+        <button>Run Replay</button>
+      </form>
+      <article id="replay-result" class="panel" hidden>
+        <h2>Replay Results</h2>
+        <div id="replay-metrics" class="metrics"></div>
+        <div class="chart-grid replay-charts">
+          <section class="panel">
+            <h2>Equity</h2>
+            <p class="chart-value" hidden></p>
+            <canvas id="replay-chart" aria-label="Equity history chart" role="img" tabindex="0" hidden></canvas>
+          </section>
+          <section class="panel chart-drawdown">
+            <h2>Drawdown</h2>
+            <p class="chart-value" hidden></p>
+            <canvas id="replay-drawdown-chart" aria-label="Drawdown history chart" role="img" tabindex="0" hidden></canvas>
+          </section>
+        </div>
+        <div id="replay-detail"></div>
+      </article>
+    </section>
+  </main>
+</body>
+</html>
