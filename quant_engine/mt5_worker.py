@@ -130,9 +130,11 @@ def _run_worker(payload, timeout, *, usage=None, scope=""):
         if result.returncode == _BUSY_EXIT_CODE:
             raise MT5Busy("MT5 terminal is busy with another operation")
         if result.returncode == _HISTORY_MISSING_EXIT_CODE:
-            raise MT5HistoryMissing()
+            first_available = json.loads(result.stdout) if result.stdout else None
+            raise MT5HistoryMissing(first_available_utc=first_available)
         if result.returncode == _HISTORY_UNAVAILABLE_EXIT_CODE:
-            raise MT5HistoryUnavailable()
+            detail = json.loads(result.stdout) if result.stdout else ""
+            raise MT5HistoryUnavailable(detail)
         result.check_returncode()
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired as exc:
@@ -401,9 +403,11 @@ if __name__ == "__main__":
             sys.stdout.buffer.write(json.dumps(response, allow_nan=False).encode())
     except MT5Busy:
         raise SystemExit(_BUSY_EXIT_CODE)
-    except MT5HistoryMissing:
+    except MT5HistoryMissing as exc:
+        sys.stdout.buffer.write(json.dumps(exc.first_available_utc).encode())
         raise SystemExit(_HISTORY_MISSING_EXIT_CODE)
-    except MT5HistoryUnavailable:
+    except MT5HistoryUnavailable as exc:
+        sys.stdout.buffer.write(json.dumps(exc.detail).encode())
         raise SystemExit(_HISTORY_UNAVAILABLE_EXIT_CODE)
     except (ValueError, MT5Unavailable, OSError, KeyError, ImportError):
         raise SystemExit(1)

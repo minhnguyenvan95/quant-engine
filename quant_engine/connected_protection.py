@@ -6,7 +6,7 @@ import json
 from uuid import uuid4
 
 from .live_readiness import allowed_reduction_until, verified_ftmo_policy
-from .mt5_execution import MAGIC, TradeBlocked, _quantity, broker_permissions
+from .mt5_execution import MAGIC, TradeBlocked, _quantity, broker_permissions, portfolio_order_comment, portfolio_tag
 
 
 class ConnectedProtection:
@@ -45,7 +45,7 @@ class ConnectedProtection:
             evidence = json.loads(row["evidence"])
             result = evidence.get("result", {})
             if evidence.get("source") in {"live_market", "portfolio_market"} and result.get("order") not in (None, "0"):
-                receipts[result["order"]] = row
+                receipts[result["order"]] = {**row, "payload": evidence}
         positions, orders = [], []
         unattributed = 0
         for position in snapshot["positions"]:
@@ -60,7 +60,6 @@ class ConnectedProtection:
                 and position.get("type") == (0 if receipt["action"] == "buy" else 1)
                 and entries and all(
                     deal.get("entry") == 0 and deal.get("order") == position_id and deal.get("magic") == MAGIC
-                    and deal.get("comment") == "QE-" + receipt["intent_id"][:24]
                     and deal.get("symbol") == position["symbol"] and deal.get("type") == position["type"]
                     and deal.get("volume") is not None
                     for deal in entries
@@ -77,7 +76,11 @@ class ConnectedProtection:
             if lots > filled:
                 unattributed += 1
                 continue
-            positions.append(position)
+            request = receipt["payload"].get("request", {})
+            members = list(request.get("allocation_deltas") or request.get("portfolio_tags") or ())
+            if not members and receipt["payload"]["source"] == "portfolio_market" and request.get("allocation_id"):
+                members = [request["allocation_id"]]
+            positions.append({**position, "portfolio_members": members})
         for order in snapshot["orders"]:
             if order.get("magic") != MAGIC:
                 continue
@@ -133,6 +136,10 @@ class ConnectedProtection:
             "volume": str(target["volume"]) if action == "close" else "0",
             "protect_until": min(observed + timedelta(seconds=15), allowed_until).isoformat(),
         }
+        if action == "close" and target["portfolio_members"]:
+            members = target["portfolio_members"]
+            intent["broker_comment"] = portfolio_order_comment(intent["id"], members)
+            intent["portfolio_tags"] = {key: portfolio_tag(key) for key in members}
         try:
             sent = self.live_orders.submit(profile, intent, reader, snapshot, risk, protective=True)
             result = {**pending, "last_outcome": sent["status"],

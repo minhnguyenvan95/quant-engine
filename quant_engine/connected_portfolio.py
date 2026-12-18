@@ -10,9 +10,11 @@ from threading import Lock
 
 import pandas as pd
 
+from .connected_allocations import live_capital
 from .execution import Instrument
-from .ledger import decimal
-from .live_feed import LiveFeed, SYMBOL, contract_snapshot
+from .ledger import ZERO, decimal, external_fill
+from .live_feed import LiveFeed, SYMBOL, contract_snapshot, portfolio_feed
+from .live_netting import NET_ALLOCATION, allocated_capital, load_net_book, net_targets
 from .live_readiness import reviewed_execution_window
 from .mt5_adapter import MT5Unavailable
 from .mt5_execution import MAGIC, TradeBlocked, _quantity
@@ -56,7 +58,7 @@ def portfolio_book(storage, profile, snapshot):
             opening = None
             if deal.get("entry") in (0, 2) and deal.get("type") in (0, 1):
                 if (deal["entry"] != 0 or deal.get("order") != position_id or deal.get("magic") != MAGIC
-                        or deal.get("comment") != "QE-" + row["intent_id"][:24] or deal.get("symbol") != row["symbol"]
+                        or deal.get("symbol") != row["symbol"]
                         or deal.get("type") != (0 if row["action"] == "buy" else 1)):
                     raise TradeBlocked("The live position has an unverified opening deal.")
                 opening = json.dumps({key: deal[key] for key in
@@ -86,25 +88,84 @@ def portfolio_book(storage, profile, snapshot):
     return {position_id: allocation for position_id, (_, allocation) in receipts.items()}, equity
 
 
-def order_for_target(positions, desired, instrument):
-    """Reduce existing hedging tickets before adding or reversing net exposure."""
-    held = sum((_quantity(row["volume"]) * (1 if row["type"] == 0 else -1) for row in positions), Decimal(0))
+def _ticket_order(row):
+    return (row.get("time_msc") or (row.get("time") or 0) * 1000, int(row["ticket"]))
+
+
+def _held_lots(positions):
+    return sum((_quantity(row["volume"]) * (1 if row["type"] == 0 else -1) for row in positions), Decimal(0))
+
+
+def _fraction(value):
+    value = decimal(value)
+    if abs(value) > Decimal("1.000000000001"):
+        raise TradeBlocked("The portfolio target exceeds its allocated exposure.")
+    return min(Decimal(1), max(Decimal(-1), value))
+
+
+def order_for_target(positions, desired, instrument, *, fifo=False, over_capacity=False):
+    """Plan one legal order, closing existing hedging tickets before reversing."""
+    positions = sorted(positions, key=_ticket_order)
     minimum = decimal(instrument.volume_min)
+    step = decimal(instrument.volume_step)
+    maximum = decimal(instrument.volume_max) // step * step
+    if any(_quantity(row["volume"]) % step for row in positions):
+        raise TradeBlocked("A portfolio ticket is off the current MT5 lot step.")
     opposite = [row for row in positions if desired == 0 or (row["type"] == 0) != (desired > 0)]
     if opposite:
-        holding = min(opposite, key=lambda row: int(row["ticket"]))
-        return "close", _quantity(holding["volume"]), holding
-    change = desired - held
-    if abs(change) < minimum:
+        holding = opposite[0]
+        if fifo and holding != positions[0]:
+            raise TradeBlocked("Broker FIFO rules prevent closing the opposite ticket first.")
+        full = _quantity(holding["volume"])
+        quantity = full if full <= maximum else min(maximum, full - minimum)
+        if quantity < minimum:
+            raise TradeBlocked("MT5 lot limits prevent closing this ticket.")
+        return "close", quantity, holding
+
+    change = desired - _held_lots(positions)
+    if abs(change) < minimum and (not over_capacity or change * desired >= 0):
         return None
-    if abs(desired) > abs(held):
-        return "buy" if change > 0 else "sell", abs(change), None
-    holding = min(positions, key=lambda row: int(row["ticket"]))
-    full = _quantity(holding["volume"])
-    quantity = min(abs(change), full)
-    if 0 < full - quantity < minimum:
-        quantity = full
-    return ("close", quantity, holding) if quantity >= minimum else None
+    if change * desired > 0:
+        return "buy" if change > 0 else "sell", min(abs(change), maximum), None
+
+    reduction = abs(change)
+    below, above = [], []
+    for holding in positions[:1] if fifo else positions:
+        full = _quantity(holding["volume"])
+        quantity = min(reduction, maximum, full - minimum)
+        if quantity >= minimum:
+            below.append((quantity, holding))
+        elif over_capacity and reduction < minimum and full >= 2 * minimum:
+            above.append((minimum, holding))
+        if full <= maximum:
+            (below if full <= reduction else above).append((full, holding))
+    if below:
+        quantity, holding = max(below, key=lambda candidate: candidate[0])
+    elif above:
+        quantity, holding = min(above, key=lambda candidate: candidate[0])
+    else:
+        raise TradeBlocked("MT5 lot limits prevent reducing this portfolio exposure.")
+    return "close", quantity, holding
+
+
+def _capital(profile, account, allocation_id, realized, positions):
+    digits = profile["currency_digits"]
+    floating = sum((decimal(row["profit"]) + decimal(row["swap"]) for row in positions), Decimal(0))
+    budgets, principal = {}, {}
+    for row in profile["allocations"]:
+        identity = row.get("allocation_id") or row["sha256"]
+        funded = decimal(row["initial_budget"])
+        principal[identity] = int(funded.scaleb(digits))
+        nav = funded + realized.get(identity, Decimal(0))
+        if identity == allocation_id:
+            nav += floating
+        budgets[identity] = int(max(Decimal(0), nav).scaleb(digits))
+    balance = int(decimal(account["balance"]).scaleb(digits))
+    equity = int(decimal(account["equity"]).scaleb(digits))
+    effective, commitment = live_capital(budgets, principal, min(balance, equity + 1))
+    return tuple(Decimal(amount).scaleb(-digits) for amount in (
+        budgets[allocation_id], effective[allocation_id], commitment,
+    ))
 
 
 class ConnectedPortfolio:
@@ -123,28 +184,61 @@ class ConnectedPortfolio:
             self.stopping = True
         self.pool.shutdown(wait=True, cancel_futures=True)
 
-    def _calculate(self, profile_id, archive_mapping, allocation, stamp, start, reader):
-        artifact = self.registry.get(allocation["sha256"])
-        adapter = self.registry.signal_adapter(allocation["sha256"])
-        feed_key = profile_id, archive_mapping["archive_digest"], allocation["sha256"]
+    def _completed(self, profile_id, archive_mapping, artifact, stamp, start, reader):
+        metadata = artifact["metadata"]
+        feed_key = profile_id, archive_mapping["archive_digest"], metadata["ACCOUNT_CONFIG"]["source_timezone"]
         with self.lock:
             feed = self.feeds.get(feed_key)
         if feed is None:
-            feed = LiveFeed.open(self.feed_directory, archive_mapping, json.dumps(artifact["metadata"]))
+            feed = LiveFeed.open(self.feed_directory, archive_mapping, json.dumps(metadata))
             with self.lock:
-                self.feeds = {key: value for key, value in self.feeds.items() if key[0] != profile_id}
                 self.feeds[feed_key] = feed
+        return feed.completed(reader, stamp, start)
+
+    def _market(self, archive_mapping, reader):
         market = reader.instrument(SYMBOL)
         if contract_snapshot(market) != archive_mapping["contract"]:
             raise TradeBlocked("The live US100 contract changed after verification.")
         quote = market.get("quote")
         if not quote or not quote["current"] or market["contract"]["trade_mode"] != 4:
             raise TradeBlocked("MT5 did not confirm a fresh, tradable US100 quote.")
-        bars = feed.completed(reader, stamp, start)
-        target = adapter.target(bars, as_of_open=stamp, allocated_equity=1)
         spec = archive_mapping["contract"]
-        instrument = Instrument(spec["trade_contract_size"], spec["volume_min"], spec["volume_step"], spec["volume_max"])
+        limit = market["contract"]["volume_limit"]
+        if limit is None:
+            raise TradeBlocked("MT5 did not return the symbol volume limit.")
+        instrument = Instrument(spec["trade_contract_size"], spec["volume_min"], spec["volume_step"], spec["volume_max"], limit)
+        return instrument, quote
+
+    def _calculate(self, profile_id, archive_mapping, allocation, stamp, start, reader):
+        sha256 = allocation["sha256"]
+        instrument, quote = self._market(archive_mapping, reader)
+        bars = self._completed(profile_id, archive_mapping, self.registry.get(sha256), stamp, start, reader)
+        target = self.registry.signal_adapter(sha256).target(bars, as_of_open=stamp, allocated_equity=1)
         return target["net_target"], instrument, quote
+
+    def _calculate_many(self, profile_id, mapping, allocations, stamp, start, reader):
+        instrument, quote = self._market(mapping, reader)
+        groups, fractions = {}, {}
+        for allocation in allocations:
+            sha256 = allocation["sha256"]
+            feed = portfolio_feed(mapping, sha256)
+            if (not feed or not feed.get("feed_verified") or feed["contract"] != mapping["contract"]
+                    or feed.get("market_clock") != mapping.get("market_clock")):
+                raise TradeBlocked(f"Attach a compatible M1 archive verified for portfolio {sha256[:12]}.")
+            artifact = self.registry.get(sha256)
+            timezone = artifact["metadata"]["ACCOUNT_CONFIG"]["source_timezone"]
+            key = feed["archive_digest"], timezone
+            groups.setdefault(key, []).append((allocation, feed, artifact))
+        with self.lock:
+            self.feeds = {key: value for key, value in self.feeds.items()
+                          if key[0] != profile_id or key[1:] in groups}
+        for group in groups.values():
+            _, feed, artifact = group[0]
+            bars = self._completed(profile_id, feed, artifact, stamp, start, reader)
+            for allocation, _, _ in group:
+                target = self.registry.signal_adapter(allocation["sha256"]).target(bars, as_of_open=stamp, allocated_equity=1)
+                fractions[allocation["allocation_id"]] = target["net_target"]
+        return fractions, instrument, quote
 
     def cycle(self, profile, snapshot, risk, reader, *, now=None, blackout=None):
         now = now or datetime.now(timezone.utc)
@@ -172,33 +266,43 @@ class ConnectedPortfolio:
         origins, equity_by_allocation = portfolio_book(self.storage, profile, snapshot)
         book = [row for row in snapshot["positions"] if row["symbol"] == SYMBOL]
         owned = [row for row in book if row.get("identifier") in origins and row.get("magic") == MAGIC]
-        if len(allocations) > 1:
-            raise TradeBlocked("Live lot attribution supports one enabled allocation per account and symbol.")
         stopping = not allocations or (window is not None and window[1] - now <= ACTION_RESERVE)
-        if stopping and not owned:
-            return {**status, "status": "waiting", "reason": "No portfolio exposure to reduce in this window."}
         with self.storage.connect() as db:
-            if db.execute("SELECT 1 FROM broker_intents WHERE account_id=? AND intent_id=?", (identity, intent_id)).fetchone():
-                return {**status, "status": "tracking", "signal_at": stamp.isoformat()}
+            shared_state = db.execute("SELECT state FROM live_net_books WHERE account_id=?", (identity,)).fetchone()
+            previous = db.execute("SELECT evidence FROM broker_intents WHERE account_id=? AND intent_id=?",
+                                  (identity, intent_id)).fetchone()
+        shared = len(allocations) > 1 or shared_state is not None
+        virtual_open = shared_state and any(decimal(lots) for lots in json.loads(shared_state["state"])["lots"].values())
+        if stopping and not owned and not virtual_open:
+            return {**status, "status": "waiting", "reason": "No portfolio exposure to reduce in this window."}
+        if previous:
+            sizing = json.loads(previous["evidence"]).get("request", {}).get("sizing", {})
+            return {**status, **sizing, "status": "tracking", "signal_at": stamp.isoformat()}
         if any(row["symbol"] == SYMBOL for row in snapshot["orders"]):
             raise TradeBlocked("A US100 pending order must be reconciled before changing portfolio exposure.")
         if any(row.get("type") not in (0, 1) for row in owned):
             raise TradeBlocked("The broker returned an unsupported US100 position side.")
-        allocation = allocations[0] if allocations else None
-        allocation_id = allocation.get("allocation_id") if allocation else origins[owned[0]["identifier"]]
-        if not allocation_id:
+        allocation = allocations[0] if len(allocations) == 1 and not shared else None
+        allocation_id = (NET_ALLOCATION if shared else allocation.get("allocation_id") if allocation
+                         else origins[owned[0]["identifier"]])
+        if not allocation_id or any(not row.get("allocation_id") for row in allocations):
             raise TradeBlocked("The portfolio allocation is missing its execution identity.")
         if not stopping and (len(owned) != len(book)
-                             or any(origins[row["identifier"]] != allocation_id for row in owned)):
+                             or (not shared and any(origins[row["identifier"]] != allocation_id for row in owned))):
             raise TradeBlocked("Existing US100 exposure belongs to a different allocation or was entered outside this portfolio.")
         mapping = profile["mappings"]["US100"]
-        if not stopping and mapping.get("portfolio_sha") != allocation["sha256"]:
+        signal_mapping = portfolio_feed(mapping, allocation["sha256"]) if allocation else mapping
+        if not stopping and (not signal_mapping or signal_mapping.get("market_clock") != mapping.get("market_clock")):
             raise TradeBlocked("Attach an archive verified for this exact portfolio revision.")
+        if shared and (snapshot["account"]["account_mode"] != "hedging" or profile["currency"] != "USD"):
+            raise TradeBlocked("Shared portfolio execution requires a verified USD hedging account.")
         spec = mapping["contract"]
         instrument = Instrument(spec["trade_contract_size"], spec["volume_min"], spec["volume_step"], spec["volume_max"])
-        desired = Decimal(0)
-        if not stopping:
-            key = (profile["revision"], stamp, allocation_id)
+        desired = notional = capital_commitment = Decimal(0)
+        held = _held_lots(owned)
+        over_capacity = cash_unreconciled = False
+        if not stopping or shared:
+            key = (profile["revision"], stamp, allocation_id, stopping)
             with self.lock:
                 item = self.pending.get(identity)
                 if item and not item[1].done():
@@ -206,17 +310,52 @@ class ConnectedPortfolio:
                 if not item or item[0] != key:
                     if not getattr(self, "stopping", False):
                         session_start = window[0] if window else stamp - pd.Timedelta(minutes=1)
-                        job = self.pool.submit(self._calculate, identity, mapping, allocation, stamp, session_start, reader)
+                        if shared:
+                            members = [] if stopping else allocations
+                            job = self.pool.submit(self._calculate_many, identity, mapping, members, stamp, session_start, reader)
+                        else:
+                            job = self.pool.submit(self._calculate, identity, signal_mapping, allocation, stamp, session_start, reader)
                         self.pending[identity] = key, job
                     return {**status, "status": "calculating"}
-            fraction, instrument, quote = item[1].result()
-            budget = decimal(allocation["initial_budget"])
-            allocation_equity = budget + equity_by_allocation.get(allocation_id, Decimal(0))
-            allocation_equity += sum((decimal(row["profit"]) + decimal(row["swap"]) for row in owned), Decimal(0))
-            capital = max(Decimal(0), min(allocation_equity, decimal(snapshot["account"]["equity"])))
-            mark = max(quote["ask"], quote["bid"])
-            desired = decimal(instrument.lots_for_notional(float(capital) * fraction, mark))
-        plan = order_for_target(owned, desired, instrument)
+            signal, instrument, quote = item[1].result()
+            mark = decimal(max(quote["ask"], quote["bid"]))
+        if shared:
+            contract = decimal(instrument.contract_size)
+            with self.storage.connect(write=True) as db:
+                book_state = load_net_book(db, profile, snapshot, owned, origins, equity_by_allocation, contract)
+                nav, budgets, capital_commitment = allocated_capital(profile, snapshot, book_state, owned, mark, contract)
+                residual, tolerance = book_state.reconcile_cash(owned, equity_by_allocation, mark, contract,
+                                                               profile["currency_digits"])
+                cash_unreconciled = abs(residual) > tolerance
+                notionals = {key: budgets[key] * _fraction(fraction) for key, fraction in signal.items()}
+                notional = sum(notionals.values(), ZERO)
+                desired, targets = net_targets(notionals, mark, instrument)
+                demands = book_state.cross(targets, mark, contract)
+                book_state.save()
+                status["allocations"] = {
+                    key: {"allocation_nav": str(nav[key]), "effective_capital": str(budgets[key]),
+                          "held_lots": str(book_state.lots.get(key, ZERO)), "target_lots": str(targets.get(key, ZERO))}
+                    for key in nav
+                }
+                status["unassigned_pnl"] = str(residual)
+            active_capital = sum((budgets[key] for key in notionals), ZERO)
+            over_capacity = abs(held) > instrument.target_lots(active_capital, mark)
+        elif not stopping:
+            allocation_equity, capital, capital_commitment = _capital(
+                profile, snapshot["account"], allocation_id, equity_by_allocation, owned,
+            )
+            notional = capital * _fraction(signal)
+            desired = instrument.target_lots(notional, mark)
+            over_capacity = abs(held) > instrument.target_lots(capital, mark)
+            status.update(allocation_nav=str(allocation_equity), effective_capital=str(capital))
+        sizing = {key: status[key] for key in ("allocation_nav", "effective_capital", "allocations", "unassigned_pnl")
+                  if key in status}
+        sizing.update(allocation_id=allocation_id, target_lots=str(desired), held_lots=str(held))
+        status.update(sizing)
+        plan = order_for_target(owned, desired, instrument, fifo=snapshot["account"].get("fifo_close", False),
+                                over_capacity=over_capacity)
+        if cash_unreconciled and (plan is None or plan[0] != "close"):
+            raise TradeBlocked("Shared portfolio P&L does not reconcile to the MT5 book.")
         if plan is None:
             return {**status, "status": "tracking", "signal_at": stamp.isoformat()}
         action, volume, position = plan
@@ -236,9 +375,28 @@ class ConnectedPortfolio:
                   "manual_blackout_schedule": bool(manual_schedule),
                   "allocation_id": origins[position["identifier"]] if position else allocation_id,
                   "portfolio_sha": allocation["sha256"] if allocation else None,
+                  "sizing": sizing,
                   "expected_positions": sorted((row["identifier"], str(_quantity(row["volume"])), row["type"], row["magic"])
-                                               for row in owned)}
+                                               for row in book)}
         if position:
-            intent.update(position_id=position["identifier"], expected_volume=str(_quantity(position["volume"])))
+            intent.update(position_id=position["identifier"], expected_volume=str(_quantity(position["volume"])),
+                          position_side=position["type"])
+        else:
+            intent.update(target_notional=str(notional), capital_commitment=str(capital_commitment),
+                          contract_size=str(instrument.contract_size))
+        if shared:
+            sign = 1 if action == "buy" or (position and position["type"] == 1) else -1
+            attribution, remainder = external_fill(demands, sign * volume)
+            if remainder and action == "close":
+                extra, remainder = external_fill({
+                    key: -lots - attribution.get(key, ZERO)
+                    for key, lots in book_state.lots.items() if lots * remainder < 0
+                }, remainder)
+                for key, delta in extra.items():
+                    attribution[key] = attribution.get(key, ZERO) + delta
+            if remainder:
+                raise TradeBlocked("The shared portfolio order could not assign all executable lots.")
+            intent.update(allocation_deltas={key: str(value) for key, value in attribution.items()},
+                          portfolio_shas=[row["sha256"] for row in allocations])
         result = self.live_orders.submit(profile, intent, reader, snapshot, risk, portfolio=True)
         return {**status, "status": "tracking", "signal_at": stamp.isoformat(), "order_status": result["status"]}

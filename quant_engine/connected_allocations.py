@@ -6,12 +6,25 @@ import re
 from uuid import uuid4
 
 from .engine import RevisionConflict
-from .ledger import decimal
+from .ledger import decimal, effective_budgets
 from .mt5_adapter import MT5Unavailable
 
 
 MAX_BALANCE_AGE = timedelta(seconds=15)
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+def live_capital(nav, principal, balance):
+    """Fund each surviving principal before unused reservations or compounding."""
+    claims = {key: min(nav[key], amount) for key, amount in principal.items()}
+    effective = effective_budgets(claims, balance)
+    committed = sum(effective.values())
+    if effective != claims:
+        return effective, committed
+    unused = {key: amount - claims[key] for key, amount in principal.items()}
+    committed += sum(effective_budgets(unused, balance - committed).values())
+    growth = effective_budgets({key: max(0, nav[key] - amount) for key, amount in principal.items()}, balance - committed)
+    return {key: amount + growth[key] for key, amount in effective.items()}, committed + sum(growth.values())
 
 
 def _budget_minor(value, digits: int) -> int:

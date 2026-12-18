@@ -11,6 +11,7 @@ class Instrument:
     volume_min: float = 0.01
     volume_step: float = 0.01
     volume_max: float = 100.0
+    volume_limit: float = 0.0
 
     def __post_init__(self):
         if (
@@ -19,19 +20,32 @@ class Instrument:
             ))
             or self.volume_step > self.volume_min or self.volume_min > self.volume_max
             or Decimal(str(self.volume_min)) % Decimal(str(self.volume_step))
+            or not isfinite(self.volume_limit) or self.volume_limit < 0
         ):
             raise ValueError("Invalid instrument sizing")
 
     def lots_for_notional(self, notional: float, mark: float) -> float:
+        lots = self.target_lots(notional, mark)
+        step = Decimal(str(self.volume_step))
+        maximum = Decimal(str(self.volume_max)) // step * step
+        return float(min(maximum, max(-maximum, lots)))
+
+    def target_lots(self, notional, mark) -> Decimal:
+        """Size total exposure, before applying the broker's per-order volume maximum."""
         if not isfinite(notional) or not isfinite(mark) or mark <= 0:
             raise ValueError("Invalid notional or mark")
+        lots = Decimal(str(notional)) / (Decimal(str(mark)) * Decimal(str(self.contract_size)))
+        return self.executable_target(lots)
+
+    def executable_target(self, signed_lots: Decimal) -> Decimal:
         step = Decimal(str(self.volume_step))
-        lots = abs(Decimal(str(notional))) / (Decimal(str(mark)) * Decimal(str(self.contract_size)))
-        lots = min(lots, Decimal(str(self.volume_max)))
+        lots = abs(signed_lots)
+        if self.volume_limit:
+            lots = min(lots, Decimal(str(self.volume_limit)))
         lots = (lots / step).to_integral_value(rounding=ROUND_DOWN) * step
         if lots < Decimal(str(self.volume_min)):
-            return 0.0
-        return float(lots if notional >= 0 else -lots)
+            return Decimal(0)
+        return lots if signed_lots >= 0 else -lots
 
 
 @dataclass(frozen=True)

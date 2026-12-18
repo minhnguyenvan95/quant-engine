@@ -250,18 +250,19 @@
     <section id="replay" class="page" hidden>
       <form class="panel settings" id="replay-form">
         <h2>Run Historical Replay</h2>
-        <div class="form-row">
-          <label>Initial equity (USD)<input name="initial_equity" type="number" min="1" step="0.01" value="100000" required></label>
-          <label>MT5 data time zone<input name="timezone" value="Europe/Helsinki" required></label>
-        </div>
+        <label>Initial equity (USD)<input name="initial_equity" type="number" min="1" step="0.01" value="100000" required></label>
         <label>Data source
           <select id="replay-source" name="source">
-            <option value="demo">Sample Data</option>
+            <option value="archive" selected>Local US100.cash M1 history (2021–2026)</option>
             <option value="upload">MT5 M1 export file</option>
             <option value="profile">MT5 Terminal History</option>
+            <option value="demo">Sample Data</option>
           </select>
         </label>
-        <label id="replay-upload" hidden>M1 data<input name="data" type="file" accept=".tsv,.csv,.txt"></label>
+        <div class="form-row" id="replay-upload" hidden>
+          <label>M1 data<input name="data" type="file" accept=".tsv,.csv,.txt"></label>
+          <label>MT5 data time zone<input name="timezone" value="Europe/Helsinki" required disabled></label>
+        </div>
         <div id="replay-profile" hidden>
           <div class="form-row">
             <label>MT5 profile<select name="profile_id" id="replay-profile-select"></select></label>
@@ -273,6 +274,7 @@
           </div>
         </div>
         <button>Run Replay</button>
+        <p id="replay-progress" class="muted" role="status" hidden></p>
       </form>
       <article id="replay-result" class="panel" hidden>
         <h2>Replay Results</h2>

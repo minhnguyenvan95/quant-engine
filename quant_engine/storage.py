@@ -103,6 +103,18 @@ CREATE TABLE IF NOT EXISTS live_portfolio_coverage (
     account_id TEXT PRIMARY KEY,
     observed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS live_net_books (
+    account_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS live_net_events (
+    account_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    intent_id TEXT,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (account_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS live_net_events_intent ON live_net_events(account_id, intent_id);
 CREATE TABLE IF NOT EXISTS trading_blackouts (
     id INTEGER PRIMARY KEY,
     event_utc TEXT NOT NULL,

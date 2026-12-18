@@ -196,6 +196,17 @@ class MarketTests(unittest.TestCase):
                 self.assertEqual(self.api.last_error.call_count, int(rates is None))
         self.api.order_send.assert_not_called()
 
+    def test_mt5_candle_after_requested_range_reports_available_history(self):
+        start = pd.Timestamp("2026-09-01T16:42:00Z")
+        first_available = pd.Timestamp("2026-09-08T01:43:00Z")
+        frame = self.bars.iloc[:1].rename(columns={"tickvol": "tick_volume", "vol": "real_volume"})
+        self.api.copy_rates_range.return_value = frame.assign(
+            time=int(first_available.timestamp())
+        ).to_records(index=False)
+        with self.assertRaises(MT5HistoryMissing) as error:
+            self.reader.history_m1("US100.cash", start, first_available)
+        self.assertEqual(error.exception.first_available_utc, first_available.isoformat())
+
     def test_rejects_bad_market_rows(self):
         by_case = [
             self.bars.iloc[::-1],

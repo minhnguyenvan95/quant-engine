@@ -6,6 +6,8 @@ from functools import lru_cache
 from hashlib import file_digest
 import json
 from pathlib import Path
+from shutil import copyfileobj
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -22,6 +24,13 @@ MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 MINUTE = pd.Timedelta(minutes=1)
 CONTRACT_FIELDS = ("point", "trade_tick_size", "trade_contract_size", "volume_min", "volume_max", "volume_step",
                    "trade_tick_value_profit", "trade_tick_value_loss", "currency_profit", "trade_calc_mode")
+
+
+def portfolio_feed(mapping, sha256):
+    if mapping.get("portfolio_sha") == sha256 and mapping.get("feed_verified") is True:
+        return mapping
+    feed = (mapping.get("portfolio_feeds") or {}).get(sha256)
+    return feed if feed and feed.get("feed_verified") is True else None
 
 
 def contract_snapshot(observed):
@@ -52,6 +61,17 @@ def compare_overlap(expected, observed):
 def archive_digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def publish_archive(source, directory, digest):
+    """Publish from the archive directory so the file inherits that directory's ACL."""
+    temporary = directory / f".{uuid4().hex}.tmp"
+    try:
+        with source.open("rb") as incoming, temporary.open("xb") as outgoing:
+            copyfileobj(incoming, outgoing, length=1024 * 1024)
+        temporary.replace(directory / (digest + ".tsv"))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def dataset_fingerprint(digest, source_timezone):
@@ -104,9 +124,12 @@ def load_archive(path, metadata, *, require_recent=True):
 
 @lru_cache(maxsize=4)
 def _stored_archive(path: Path, digest: str, metadata_json: str):
-    if archive_digest(path) != digest:
-        raise TradeBlocked("The attached M1 archive has changed.")
-    return load_archive(path, json.loads(metadata_json), require_recent=False)
+    try:
+        if archive_digest(path) != digest:
+            raise TradeBlocked("The attached M1 archive has changed.")
+        return load_archive(path, json.loads(metadata_json), require_recent=False)
+    except PermissionError as exc:
+        raise TradeBlocked("The live worker cannot read the verified M1 archive. Check its file permissions.") from exc
 
 
 @dataclass

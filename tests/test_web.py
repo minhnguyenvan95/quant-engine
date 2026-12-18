@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
@@ -17,7 +18,8 @@ from quant_engine.demo import demo_bars
 from quant_engine.mt5_adapter import MT5Unavailable
 from quant_engine.mt5_usage import account_key
 from quant_engine.mt5_worker import MT5Busy
-from quant_engine.web import WebApplication, handler_for
+from quant_engine.remote import remote_handler
+from quant_engine.web import REPLAY_ARCHIVE, WebApplication, handler_for
 
 
 class WebTests(unittest.TestCase):
@@ -68,6 +70,85 @@ class WebTests(unittest.TestCase):
         self.assertEqual(replay["strategy_portfolio"]["sha256"], BUNDLED_SHA256)
         self.assertEqual(replay["strategy_portfolio"]["portfolio_id"], "p_e8c496f237fcec520c91")
 
+    def test_remote_tunnel_authenticates_and_forwards_same_origin_requests(self):
+        host = "example.trycloudflare.com"
+        origin = f"https://{host}"
+        key = "test-only-remote-key-not-for-use-abroad"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), remote_handler(origin, key, self.server.server_port))
+        self.addCleanup(server.server_close)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+
+        def remote_request(method, path, body=None, **headers):
+            with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=8)) as connection:
+                connection.request(method, path, body, {"Host": host, **headers})
+                response = connection.getresponse()
+                return response.status, response.getheaders(), response.read()
+
+        status, _, landing = remote_request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"/_access.js", landing)
+        self.assertNotIn(key.encode(), landing)
+        self.assertEqual(remote_request("GET", "/open")[2], landing)
+        self.assertEqual(remote_request("GET", "/api/config/risk")[0], 401)
+        login_headers = {"X-Quant-Engine": "1", "Content-Type": "text/plain"}
+        self.assertEqual(remote_request("POST", "/_access", key, Origin="https://other.example", **login_headers)[0], 403)
+        self.assertEqual(remote_request("POST", "/_access", "x" * len(key), Origin=origin, **login_headers)[0], 401)
+        status, response_headers, _ = remote_request("POST", "/_access", key, Origin=origin, **login_headers)
+        self.assertEqual(status, 200)
+        session = dict(response_headers)["Set-Cookie"]
+        self.assertIn("; Secure; HttpOnly; SameSite=Strict", session)
+        cookie = session.split(";", 1)[0]
+        tampered = cookie[:-1] + ("0" if cookie[-1] != "0" else "1")
+        self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=tampered)[0], 401)
+        self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=cookie)[0], 200)
+        self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=cookie, Host="other.example")[0], 403)
+        with patch("quant_engine.remote.time", return_value=datetime.now(timezone.utc).timestamp() + 8 * 24 * 3600):
+            self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=cookie)[0], 401)
+        path = "/api/replay/demo"
+        body = json.dumps({"initial_equity": 100_000})
+        headers = {"Cookie": cookie, "Content-Type": "application/json", "X-Quant-Engine": "1"}
+        self.assertEqual(remote_request("POST", path, body, Origin="https://other.example", **headers)[0], 403)
+        code, _, response = remote_request("POST", path, body, Origin=origin, **headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(response)["summary"]["initial_equity"], 100_000)
+
+    def test_local_archive_replays_in_live_mode_and_refreshes_after_file_change(self):
+        path = "/api/replay/archive"
+        body = {"initial_equity": 100_000}
+        with TemporaryDirectory() as directory:
+            archive = Path(directory) / REPLAY_ARCHIVE.name
+            with (
+                patch("quant_engine.web.REPLAY_ARCHIVE", archive),
+                patch.object(self.application, "simulation_enabled", return_value=False),
+            ):
+                code, missing = self.request("POST", path, body)
+                self.assertEqual(code, 404)
+                self.assertIn(archive.name, missing["error"])
+
+                bars = demo_bars()
+                export = bars.copy()
+                timestamps = export.index.tz_convert("Europe/Helsinki")
+                export.columns = [f"<{column.upper()}>" for column in export.columns]
+                export.insert(0, "<TIME>", timestamps.strftime("%H:%M:%S"))
+                export.insert(0, "<DATE>", timestamps.strftime("%Y.%m.%d"))
+                export.to_csv(archive, sep="\t", index=False)
+
+                code, replay = self.request("POST", path, body)
+                self.assertEqual(code, 200)
+                self.assertEqual(replay["archive"]["filename"], archive.name)
+                self.assertEqual(replay["archive"]["start_utc"], bars.index[0].isoformat())
+                self.assertEqual(replay["summary"]["bars"], len(bars))
+                with patch("quant_engine.web.alpha.load_mt5") as load:
+                    self.assertEqual(self.request("POST", path, body), (200, replay))
+                    load.assert_not_called()
+
+                export.iloc[:-1].to_csv(archive, sep="\t", index=False)
+                code, updated = self.request("POST", path, body)
+                self.assertEqual(code, 200)
+                self.assertEqual(updated["summary"]["bars"], len(bars) - 1)
+
     def test_serves_english_ui_and_assets(self):
         connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=8)
         try:
@@ -109,6 +190,7 @@ class WebTests(unittest.TestCase):
             worker.assert_not_called()
         with patch("quant_engine.web.MT5Reader", autospec=True) as reader:
             reader.return_value.history_m1.return_value = bars
+            reader.return_value.profile = self.application._mt5_binding(config.profile(profile["id"]))
             reader.return_value.account.return_value = {"login": 123, "observed_at": "2026-12-17T00:00:00+00:00"}
             check, identity = self.request("POST", f"/api/mt5/profiles/{profile['id']}/check", {})
             self.assertEqual(check, 200)
@@ -122,19 +204,23 @@ class WebTests(unittest.TestCase):
             })
             self.assertEqual(code, 200)
             self.assertEqual(replay["summary"]["initial_equity"], 10_000)
+            self.assertEqual(replay["mt5_history"]["downloaded_bars"], len(bars))
+            self.assertEqual(replay["mt5_history"]["cached_bars"], 0)
             self.assertEqual(reader.call_args.args[0].login, 123)
             reader.return_value.history_m1.assert_called_once_with("US100.cash", start, end)
 
-        for exit_code, expected_status, message in (
-            (1, 503, "Could not connect"),
-            (3, 400, "No completed M1 bars"),
-            (4, 503, "MT5 could not retrieve valid M1 history"),
+        for exit_code, expected_status, message, stdout in (
+            (1, 503, "Could not connect", b""),
+            (3, 400, "No completed M1 bars", b""),
+            (3, 400, "first candle returned by this terminal is 2026-11-11 00:00 UTC",
+             b'"2026-11-11T00:00:00+00:00"'),
+            (4, 503, "Terminal error -2", b'"Terminal error -2 while reading M1 bars."'),
         ):
             with self.subTest(exit_code=exit_code), patch("quant_engine.mt5_worker.subprocess.run") as run:
-                run.return_value = CompletedProcess([], exit_code, stdout=b"", stderr=b"")
+                run.return_value = CompletedProcess([], exit_code, stdout=stdout, stderr=b"")
                 code, error = self.request("POST", "/api/replay/profile", {
                     "initial_equity": 10_000, "profile_id": profile["id"], "symbol": "US100.cash",
-                    "start_utc": start, "end_utc": end,
+                    "start_utc": "2026-11-01T00:00:00+00:00", "end_utc": "2026-11-11T00:00:00+00:00",
                 })
                 self.assertEqual(code, expected_status)
                 self.assertIn(message, error["error"])

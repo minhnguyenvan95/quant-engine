@@ -28,13 +28,14 @@ from .engine import RevisionConflict, SimulationEngine, encode
 from .market import M1RangeError
 from .mt5_adapter import MT5HistoryMissing, MT5HistoryUnavailable, MT5Profile, MT5Unavailable
 from .mt5_observations import MT5Observations
+from .mt5_replay_history import MT5ReplayHistory
 from .mt5_worker import MT5Busy, PersistentMT5Observer, ProcessMT5Reader as MT5Reader, _hold_lock, probe_terminal
 from .mt5_usage import MT5Usage, account_key
 from .live_readiness import assess_live_readiness, record_standard_2_step
 from .live_feed import (MAX_ARCHIVE_BYTES, SYMBOL, archive_digest, contract_snapshot, dataset_fingerprint,
-                        load_archive, match_broker_clock)
+                        load_archive, match_broker_clock, publish_archive)
 from .live_orders import LiveOrders, order_input
-from .mt5_execution import TradeBlocked, broker_permissions
+from .mt5_execution import TradeBlocked, broker_permissions, portfolio_tag
 from .monitor import ConnectedMonitor
 from .registry import PortfolioRegistry
 from .risk import RiskPolicy
@@ -46,7 +47,7 @@ from .trading_blackouts import TradingBlackouts
 STATIC = Path(__file__).with_name("static")
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css")}
-MAX_BARS_BYTES = 32 * 1024 * 1024
+REPLAY_ARCHIVE = STATIC.parent.parent / "data" / "US100.cash_M1_202101212200_202612112349.csv"
 DISPLAY_SNAPSHOT_MAX_AGE = 120
 DASHBOARD_SNAPSHOT_MAX_AGE = 45
 LOG = logging.getLogger(__name__)
@@ -58,7 +59,10 @@ class WebApplication:
         self.registry = PortfolioRegistry(self.storage)
         self.engine = SimulationEngine(self.registry)
         self.configuration = Configuration(config_root or self.storage.path.parent / "config", self.storage)
+        self.mt5_replay_history = MT5ReplayHistory(self.configuration.root / "replay-m1.sqlite3")
         self.advance_lock = Lock()
+        self._replay_lock = Lock()
+        self._last_archive_replay = None
         self.observations = MT5Observations(self.storage.path.with_name(f"{self.storage.path.stem}-mt5.sqlite3"))
         self.mt5_usage = MT5Usage(self.storage.path.with_name(f"{self.storage.path.stem}-mt5-usage.sqlite3"))
         self.connected_risk = ConnectedDailyRisk(self.observations.path)
@@ -81,6 +85,25 @@ class WebApplication:
 
     def simulation_enabled(self):
         return self.configuration.global_settings()["mode"] == "simulation"
+
+    def replay_archive(self, initial_equity):
+        # Serialize archive runs and retain only the last chart and summary.
+        with self._replay_lock:
+            revision = REPLAY_ARCHIVE.stat()
+            key = (REPLAY_ARCHIVE, revision.st_size, revision.st_mtime_ns, initial_equity)
+            if self._last_archive_replay and self._last_archive_replay[0] == key:
+                return self._last_archive_replay[1]
+            zone = alpha.ACCOUNT_CONFIG["source_timezone"]
+            bars = alpha.load_mt5(REPLAY_ARCHIVE, source_timezone=zone)
+            result = replay_response(bars, initial_equity)
+            result["archive"] = {
+                "filename": REPLAY_ARCHIVE.name,
+                "source_timezone": zone,
+                "start_utc": bars.index[0].isoformat(),
+                "end_utc": bars.index[-1].isoformat(),
+            }
+            self._last_archive_replay = (key, result)
+            return result
 
     def global_risk(self):
         settings = self.configuration.global_settings()
@@ -122,6 +145,9 @@ class WebApplication:
             profile["monitor_heartbeat"] = heartbeat
             profile["portfolio_runtime"] = {**runtime, "blockers": blockers}
             profile["live_feed_upload"] = True
+            for allocation in profile["allocations"]:
+                if allocation.get("allocation_id"):
+                    allocation["mt5_tag"] = portfolio_tag(allocation["allocation_id"])
         return profiles
 
     def create_profile(self, body):
@@ -397,12 +423,19 @@ class WebApplication:
             market_clock = match_broker_clock(
                 overlap, reader, ftmo=re.fullmatch(r"FTMO-Server[0-9]*", profile["server"], re.IGNORECASE) is not None,
             )
-            path.replace(self.feed_directory / (digest + ".tsv"))
+            publish_archive(path, self.feed_directory, digest)
             mapping = {"broker_symbol": SYMBOL, "instrument_verified": True, "economics_verified": True,
                        "feed_verified": True, "evidence_reference": reference.strip(), "contract": contract,
                        "archive_digest": digest, "portfolio_sha": portfolio, "market_clock": market_clock,
                        "verified_development_signals": verified_signals,
                        "matches_export_dataset": canonical_dataset == item["metadata"]["RESEARCH_ENVIRONMENT"].get("dataset")}
+            previous = profile["mappings"].get("US100", {})
+            checks = dict(previous.get("portfolio_feeds", {}))
+            if previous.get("portfolio_sha") and previous.get("feed_verified"):
+                checks[previous["portfolio_sha"]] = {key: value for key, value in previous.items()
+                                                     if key != "portfolio_feeds"}
+            checks[portfolio] = mapping.copy()
+            mapping["portfolio_feeds"] = checks
             return self.configuration.write_profile(
                 {**profile, "mappings": {**(profile.get("mappings") or {}), "US100": mapping}},
                 profile_id=profile_id, expected_revision=revision,
@@ -463,6 +496,13 @@ class WebApplication:
                      AND excluded.checked_at >= profile_health.checked_at""",
                 (profile["id"], profile["revision"], status, timestamp),
             )
+
+
+def replay_equity(value):
+    amount = float(value)
+    if not np.isfinite(amount) or amount <= 0:
+        raise TradeBlocked("Enter a positive, finite starting equity.")
+    return amount
 
 
 def replay_response(bars, initial_equity):
@@ -529,7 +569,13 @@ def handler_for(app):
             port = self.server.server_port
             allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
             host = self.headers.get("Host")
-          
+            if host not in allowed_hosts:
+                return self.respond(403, {"error": "Use the authenticated Quant Engine tunnel for remote access."})
+            if self.command == "POST" and (
+                self.headers.get("X-Quant-Engine") != "1"
+                or self.headers.get("Origin") not in (None, f"http://{host}")
+            ):
+                return self.respond(403, {"error": "Submit this request from the Quant Engine dashboard."})
             try:
                 self.dispatch(urlsplit(self.path).path)
             except BrokenPipeError:
@@ -598,39 +644,53 @@ def handler_for(app):
                     result = app.registry.register(self.read_body(MAX_SOURCE_BYTES))
                     return self.respond(201, result)
                 portfolio_delete = re.fullmatch(r"/api/portfolios/([a-f0-9]{64})", path)
-                if portfolio_delete and self.headers.get("X-Quant-Engine") == "1":
+                if portfolio_delete:
                     app.delete_portfolio(portfolio_delete[1])
                     return self.respond(200, {"deleted": portfolio_delete[1]})
                 if path == "/api/mt5/profiles":
                     return self.respond(201, app.create_profile(self.json_body()))
+                if path == "/api/replay/archive":
+                    amount = replay_equity(self.json_body()["initial_equity"])
+                    try:
+                        return self.respond(200, app.replay_archive(amount))
+                    except FileNotFoundError:
+                        return self.respond(404, {
+                            "error": f"Local history is missing. Place {REPLAY_ARCHIVE.name} in the data folder "
+                                     "or select another data source.",
+                        })
                 if path == "/api/replay/demo":
                     if not app.simulation_enabled():
-                        return self.respond(403, {"error": "Select MT5 history or an export file."})
-                    amount = float(self.json_body()["initial_equity"])
+                        return self.respond(403, {"error": "Select local history, MT5 history, or an export file."})
+                    amount = replay_equity(self.json_body()["initial_equity"])
                     return self.respond(200, replay_response(demo_bars(), amount))
                 if path == "/api/replay/mt5":
-                    amount = float(self.headers.get("X-Initial-Equity", "100000"))
-                    source = self.read_body(MAX_BARS_BYTES)
+                    amount = replay_equity(self.headers.get("X-Initial-Equity", "100000"))
                     with TemporaryDirectory(dir=app.storage.path.parent) as directory:
                         upload = Path(directory) / "bars.tsv"
-                        upload.write_bytes(source)
-                        zone = self.headers.get("X-Source-Timezone", "Europe/Helsinki")
+                        self.save_archive(upload)
+                        zone = self.headers.get("X-Source-Timezone", alpha.ACCOUNT_CONFIG["source_timezone"])
                         bars = alpha.load_mt5(upload, source_timezone=zone)
                     return self.respond(200, replay_response(bars, amount))
                 if path == "/api/replay/profile":
                     body = self.json_body()
-                    amount = float(body["initial_equity"])
+                    amount = replay_equity(body["initial_equity"])
                     symbol = body["symbol"].strip()
                     if not symbol:
                         return self.respond(400, {"error": "Enter the MT5 symbol."})
                     reader = app.mt5_reader(body["profile_id"])
                     try:
-                        bars = reader.history_m1(symbol, body["start_utc"], body["end_utc"])
+                        bars, stats = app.mt5_replay_history.load(
+                            reader, body["profile_id"], symbol, body["start_utc"], body["end_utc"],
+                        )
                     except MT5HistoryMissing as exc:
-                        return self.respond(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return self.respond(HTTPStatus.BAD_REQUEST, {
+                            "error": str(exc), "first_available_utc": exc.first_available_utc,
+                        })
                     except MT5HistoryUnavailable as exc:
                         return self.respond(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
-                    return self.respond(200, replay_response(bars, amount))
+                    result = replay_response(bars, amount)
+                    result["mt5_history"] = {"symbol": symbol, **stats}
+                    return self.respond(200, result)
             account = re.fullmatch(r"/api/accounts/([a-f0-9]{32})(?:/(advance|allocations|risk))?", path)
             if account:
                 if not app.simulation_enabled():

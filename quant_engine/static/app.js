@@ -953,6 +953,9 @@ function portfolioExecutionChecks(account, portfolio, onAccountSaved) {
   panel.append(blockers);
   const runtime = element("ul");
   runtime.dataset.portfolioBlockers = account.id;
+  const allocation = allocationFor(account, portfolio);
+  runtime.dataset.allocationId = allocation?.allocation_id ?? "";
+  if (allocation?.mt5_tag) panel.append(element("p", "MT5 order tag " + allocation.mt5_tag, "muted"));
   renderPortfolioBlockers(runtime, account.portfolio_runtime);
   panel.append(runtime);
   if (typeof portfolio.signal_compatible !== "boolean") return panel;
@@ -991,7 +994,9 @@ function liveArchiveForm(account, portfolio, onAccountSaved) {
   const reference = element("input");
   reference.required = true;
   reference.maxLength = 250;
-  reference.value = account.mappings?.US100?.evidence_reference ?? "";
+  const mapping = account.mappings?.US100;
+  const portfolioFeed = mapping?.portfolio_sha === portfolio.sha256 ? mapping : mapping?.portfolio_feeds?.[portfolio.sha256];
+  reference.value = portfolioFeed?.evidence_reference ?? "";
   for (const [title, control] of [["Full MT5 M1 archive", archive], ["Archive source reference", reference]]) {
     const label = element("label", title);
     label.append(control);
@@ -1026,6 +1031,17 @@ function liveArchiveForm(account, portfolio, onAccountSaved) {
 
 function renderPortfolioBlockers(target, runtime) {
   const messages = (runtime?.blockers ?? []).map((blocker) => element("li", blocker.message));
+  const member = target.dataset.allocationId;
+  const sizing = runtime?.allocations?.[member] ?? (member && runtime?.allocation_id === member ? runtime : null);
+  if (sizing) {
+    if (sizing.effective_capital != null) {
+      messages.push(element("li", `Portfolio NAV ${money(Number(sizing.allocation_nav))} · Effective capital ${money(Number(sizing.effective_capital))}`));
+    }
+    messages.push(element("li", `Portfolio holds ${sizing.held_lots} lots · Target ${sizing.target_lots} lots`));
+    if (runtime.allocations) {
+      messages.push(element("li", `MT5 net position ${runtime.held_lots} lots · Net target ${runtime.target_lots} lots`));
+    }
+  }
   target.replaceChildren(...messages);
   target.hidden = !messages.length;
 }
@@ -1342,7 +1358,7 @@ function riskForm() {
 function replayResult() {
   if (!state.replay) return;
   byId("replay-result").hidden = false;
-  const { summary, history } = state.replay;
+  const { summary, history, archive, mt5_history } = state.replay;
   metrics(byId("replay-metrics"), [
     ["Final Equity", money(summary.final_equity)],
     ["Return", percent(summary.return_pct)],
@@ -1354,8 +1370,19 @@ function replayResult() {
   const facts = element("dl", undefined, "details");
   details(facts, [
     ["Replay Portfolio", state.replay.strategy_portfolio?.portfolio_id ?? "p_e8c496f237fcec520c91"],
-    ["Range (UTC)", utc(summary.start_utc) + " – " + utc(summary.end_utc)],
-    ["M1 Bars", number(summary.bars, 0)], ["Starting Equity", money(summary.initial_equity)],
+    ...(archive ? [
+      ["Data File", archive.filename],
+      ["Data Range (UTC)", utc(archive.start_utc) + " – " + utc(archive.end_utc)],
+      ["Data Time Zone", archive.source_timezone],
+    ] : []),
+    ...(mt5_history ? [
+      ["MT5 Symbol", mt5_history.symbol],
+      ["Candles from Local Cache", number(mt5_history.cached_bars, 0)],
+      ["Candles Downloaded from MT5", number(mt5_history.downloaded_bars, 0)],
+      ...(mt5_history.empty_ranges ? [["Ranges with No MT5 Candles", number(mt5_history.empty_ranges, 0)]] : []),
+    ] : []),
+    ["Replay Range (UTC)", utc(summary.start_utc) + " – " + utc(summary.end_utc)],
+    ["M1 Bars Used", number(summary.bars, 0)], ["Starting Equity", money(summary.initial_equity)],
     ["Financing Cost", money(summary.financing)], ["Turnover", money(summary.turnover)],
   ]);
   byId("replay-detail").replaceChildren(facts);
@@ -1489,12 +1516,12 @@ function render() {
   byId("workspace-mode").textContent = connectedOnly || (accountScoped && profile) ? "MT5 Trading" : "Simulation Mode";
   byId("account-form").hidden = connectedOnly;
   byId("account-forms").classList.toggle("profile-only", byId("account-form").hidden);
-  byId("replay-source").options[0].hidden = connectedOnly;
-  byId("replay-source").options[0].disabled = connectedOnly;
+  const sampleSource = byId("replay-source").querySelector('[value="demo"]');
+  sampleSource.hidden = sampleSource.disabled = connectedOnly;
   if (state.page === "portfolios") portfolios();
   if (state.page === "replay") {
     const source = byId("replay-source").value;
-    configureReplay(connectedOnly && source === "demo" ? "profile" : source);
+    configureReplay(connectedOnly && source === "demo" ? "archive" : source);
     replayResult();
   }
   if (profile) {
@@ -1709,29 +1736,42 @@ bindForm("global-risk-form", async (data) => {
   status("Daily loss policy saved.");
 });
 bindForm("replay-form", async (data) => {
-  if (data.source === "upload") {
-    if (!data.data.size) throw new Error("Select an M1 data file.");
-    state.replay = await api("/api/replay/mt5", {
-      file: data.data,
-      headers: { "X-Initial-Equity": data.initial_equity, "X-Source-Timezone": data.timezone },
-    });
-  } else if (data.source === "profile") {
-    if (!data.profile_id || !data.start_local || !data.end_local || !data.symbol) {
-      throw new Error("Select an MT5 profile, symbol, and time range.");
+  const progress = byId("replay-progress");
+  progress.textContent = {
+    archive: "Running replay on the local US100.cash M1 history…",
+    profile: "Loading M1 history from disk and requesting missing months from MT5…",
+  }[data.source] ?? "Running replay…";
+  progress.hidden = false;
+  try {
+    if (data.source === "archive") {
+      state.replay = await api("/api/replay/archive", { data: { initial_equity: data.initial_equity } });
+    } else if (data.source === "upload") {
+      if (!data.data.size) throw new Error("Select an M1 data file.");
+      state.replay = await api("/api/replay/mt5", {
+        file: data.data,
+        headers: { "X-Initial-Equity": data.initial_equity, "X-Source-Timezone": data.timezone },
+      });
+    } else if (data.source === "profile") {
+      if (!data.profile_id || !data.start_local || !data.end_local || !data.symbol) {
+        throw new Error("Select an MT5 profile, symbol, and time range.");
+      }
+      state.replay = await api("/api/replay/profile", { data: {
+        initial_equity: data.initial_equity, profile_id: data.profile_id, symbol: data.symbol,
+        start_utc: new Date(data.start_local).toISOString(), end_utc: new Date(data.end_local).toISOString(),
+      } });
+    } else {
+      state.replay = await api("/api/replay/demo", { data: { initial_equity: data.initial_equity } });
     }
-    state.replay = await api("/api/replay/profile", { data: {
-      initial_equity: data.initial_equity, profile_id: data.profile_id, symbol: data.symbol,
-      start_utc: new Date(data.start_local).toISOString(), end_utc: new Date(data.end_local).toISOString(),
-    } });
-  } else {
-    state.replay = await api("/api/replay/demo", { data: { initial_equity: data.initial_equity } });
+    if (state.page === "replay") replayResult();
+  } finally {
+    progress.hidden = true;
   }
-  if (state.page === "replay") replayResult();
 });
 
 function configureReplay(source, profileId) {
   byId("replay-source").value = source;
   byId("replay-upload").hidden = source !== "upload";
+  byId("replay-form").elements.timezone.disabled = source !== "upload";
   byId("replay-profile").hidden = source !== "profile";
   if (source === "profile") {
     const select = byId("replay-profile-select");

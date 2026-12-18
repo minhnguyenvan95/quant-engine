@@ -42,13 +42,17 @@ class MT5Unavailable(RuntimeError):
 
 
 class MT5HistoryMissing(MT5Unavailable):
-    def __init__(self):
-        super().__init__("No completed M1 bars are available for this symbol and time range. Choose a range with market data.")
+    def __init__(self, detail="", *, first_available_utc=None):
+        self.first_available_utc = first_available_utc
+        super().__init__("No completed M1 bars are available for this symbol and time range. "
+                         + (detail or "Choose a range with market data."))
 
 
 class MT5HistoryUnavailable(MT5Unavailable):
-    def __init__(self):
-        super().__init__("MT5 could not retrieve valid M1 history. Check the symbol and its chart history, then try again.")
+    def __init__(self, detail=""):
+        self.detail = detail
+        super().__init__("MT5 could not retrieve valid M1 history. "
+                         + (detail or "Check the symbol and its chart history, then try again."))
 
 
 def _rows(rows, fields: tuple[str, ...], source: str) -> list[dict]:
@@ -210,6 +214,7 @@ class MT5Reader:
             "broker_trade_mode": {0: "demo", 1: "contest", 2: "real"}.get(
                 getattr(account, "trade_mode", None), "unknown",
             ),
+            "fifo_close": getattr(account, "fifo_close", False) is True,
             "trade_allowed": getattr(account, "trade_allowed", False) is True,
             "trade_expert": getattr(account, "trade_expert", False) is True,
             "observed_at": now.isoformat(),
@@ -307,7 +312,8 @@ class MT5Reader:
             fields = (
                 "description", "path", "digits", "point", "currency_profit", "currency_margin",
                 "trade_tick_size", "trade_tick_value_profit", "trade_tick_value_loss",
-                "trade_contract_size", "volume_min", "volume_max", "volume_step", "trade_mode", "trade_exemode",
+                "trade_contract_size", "volume_min", "volume_max", "volume_step", "volume_limit",
+                "trade_mode", "trade_exemode",
                 "trade_calc_mode",
             )
             contract = _rows((info,), fields, "contract specification")[0]
@@ -333,13 +339,19 @@ class MT5Reader:
             raw_start = broker_label(start.to_pydatetime(), self.profile.market_clock)
             raw_end = broker_label(last.to_pydatetime(), self.profile.market_clock)
             rates = api.copy_rates_range(symbol, api.TIMEFRAME_M1, raw_start, raw_end)
-            history_missing = api.last_error()[0] == _NO_HISTORY_CODE if rates is None else not len(rates)
-            if not history_missing:
-                try:
-                    bars = self._bar_times(mt5_rates_frame(rates))
-                    if bars.index[0] < start or bars.index[-1] >= end:
-                        raise ValueError("MT5 returned bars outside the requested range")
-                except (ValueError, KeyError, MT5Unavailable) as exc:
-                    raise MT5HistoryUnavailable() from exc
-                return bars
-        raise MT5HistoryMissing()
+            if rates is None:
+                code = api.last_error()[0]
+                if code == _NO_HISTORY_CODE:
+                    raise MT5HistoryMissing()
+                raise MT5HistoryUnavailable(f"Terminal error {code} while reading M1 bars.")
+            if not len(rates):
+                raise MT5HistoryMissing()
+            try:
+                bars = self._bar_times(mt5_rates_frame(rates))
+            except (ValueError, KeyError, MT5Unavailable) as exc:
+                raise MT5HistoryUnavailable(str(exc)) from exc
+            if bars.index[0] >= end:
+                raise MT5HistoryMissing(first_available_utc=bars.index[0].isoformat())
+            if bars.index[0] < start or bars.index[-1] >= end:
+                raise MT5HistoryUnavailable("The terminal returned bars outside the requested range.")
+            return bars

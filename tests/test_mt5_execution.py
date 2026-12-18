@@ -46,6 +46,43 @@ class MT5ExecutionTests(unittest.TestCase):
         self.assertEqual(self.api.order_send.call_args.args[0]["position"], 23)
         self.assertEqual(self.api.order_send.call_args.args[0]["type"], self.api.ORDER_TYPE_SELL)
 
+    def test_autonomous_partial_close_uses_ticket_and_preserves_a_legal_residual(self):
+        position = SimpleNamespace(ticket=23, identifier=15, symbol="US100.cash", volume=.25, type=0, magic=MAGIC)
+        self.api.positions_get.return_value = (position,)
+        self.api.orders_get.return_value = ()
+        self.api.symbol_info.return_value.volume_min = .10
+        intent = {
+            **self.intent, "action": "close", "ticket": "23", "position_id": "15", "position_side": 0,
+            "volume": "0.11", "expected_volume": "0.25",
+            "execution_until": self.intent["risk_expires_at"], "expected_positions": [["15", "0.25", 0, MAGIC]],
+        }
+        self.assertEqual(send_market_order(self.reader, {**intent, "volume": "0.16"})["status"], "REJECTED")
+        self.api.order_send.assert_not_called()
+        self.assertEqual(send_market_order(self.reader, intent)["status"], "DONE")
+        request = self.api.order_send.call_args.args[0]
+        self.assertEqual((request["type"], request["position"], request["volume"]), (1, 23, .11))
+
+    def test_portfolio_increase_rechecks_reserved_capital_and_notional_at_the_new_quote(self):
+        self.api.positions_get.return_value = ()
+        self.api.orders_get.return_value = ()
+        self.api.order_check.return_value.equity = 980
+        self.api.symbol_info.return_value.trade_contract_size = 1
+        intent = {**self.intent, "execution_until": self.intent["risk_expires_at"], "expected_positions": [],
+                  "target_notional": "200.01", "contract_size": "1", "capital_commitment": "999.99"}
+        tick = self.api.symbol_info_tick.return_value
+        self.api.symbol_info_tick.side_effect = (tick, SimpleNamespace(time=tick.time, bid=20001, ask=20002))
+        self.assertEqual(send_market_order(self.reader, intent)["status"], "REJECTED")
+        self.api.order_send.assert_not_called()
+
+        self.api.symbol_info_tick.side_effect = None
+        self.api.account_info.return_value.equity = 999.98
+        self.assertEqual(send_market_order(self.reader, intent)["status"], "REJECTED")
+        self.api.order_send.assert_not_called()
+
+        self.api.account_info.return_value.equity = 1000
+        self.assertEqual(send_market_order(self.reader, intent)["status"], "DONE")
+        self.api.order_send.assert_called_once()
+
     def test_worker_rejects_invalid_volume_and_disabled_algo_trading(self):
         self.assertEqual(send_market_order(self.reader, {**self.intent, "volume": "0.015"})["status"], "REJECTED")
         self.api.terminal_info.return_value.tradeapi_disabled = True

@@ -2,8 +2,10 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from math import isfinite
 
+from .execution import Instrument
 from .mt5_adapter import MT5Reader, MT5Unavailable
 
 
@@ -12,6 +14,21 @@ MAGIC = 364272
 
 class TradeBlocked(ValueError):
     pass
+
+
+def portfolio_tag(allocation_id):
+    return "P" + sha256(allocation_id.encode()).hexdigest()[:7].upper()
+
+
+def portfolio_order_comment(intent_id, allocations):
+    members = sorted(allocations)
+    tag = (portfolio_tag(members[0]) if len(members) == 1
+           else "M" + sha256("\0".join(members).encode()).hexdigest()[:7].upper())
+    return f"QE-{tag}-{intent_id[:18]}"
+
+
+def trade_comment(intent_id, request):
+    return request.get("broker_comment") or "QE-" + intent_id[:24]
 
 
 def _quantity(value):
@@ -45,6 +62,14 @@ def _require_permissions(reader, api):
     ):
         raise TradeBlocked("MT5 must be connected to the real account with Algo Trading and Python trading enabled.")
     return account
+
+
+def _fresh_tick(reader, api, symbol):
+    tick = api.symbol_info_tick(symbol)
+    if tick is None or not (0 < tick.bid <= tick.ask and isfinite(tick.ask)
+                           and 0 <= datetime.now(timezone.utc).timestamp() - reader.quote_epoch(tick.time) <= 30):
+        raise TradeBlocked("There is no fresh quote. Check the symbol and market hours.")
+    return tick
 
 
 def _request(reader, api, account, intent):
@@ -89,15 +114,17 @@ def _request(reader, api, account, intent):
 
     if not api.symbol_select(symbol, True):
         raise TradeBlocked("The selected MT5 symbol is unavailable.")
-    info, tick = api.symbol_info(symbol), api.symbol_info_tick(symbol)
-    if info is None or tick is None or getattr(info, "custom", False):
-        raise TradeBlocked("MT5 could not provide a tradable symbol and quote.")
-    if not (0 < tick.bid <= tick.ask and isfinite(tick.ask)
-            and 0 <= datetime.now(timezone.utc).timestamp() - reader.quote_epoch(tick.time) <= 30):
-        raise TradeBlocked("There is no fresh quote. Check the symbol and market hours.")
+    info = api.symbol_info(symbol)
+    if info is None or getattr(info, "custom", False):
+        raise TradeBlocked("MT5 could not provide a tradable symbol.")
+    tick = _fresh_tick(reader, api, symbol)
     minimum, maximum, step = map(_quantity, (info.volume_min, info.volume_max, info.volume_step))
     if not minimum <= volume <= maximum or volume % step:
         raise TradeBlocked(f"Invalid volume for {symbol}. Use {minimum}–{maximum} lots in steps of {step}.")
+    if position is not None:
+        residual = _quantity(position.volume) - volume
+        if residual and (residual < minimum or residual % step):
+            raise TradeBlocked("The remaining position would violate MT5 minimum lot or volume step.")
 
     # MT5 uses a bitmask in symbol_info and a different enum in trade requests.
     if info.trade_exemode in (0, 1) or info.filling_mode & 1:
@@ -109,7 +136,7 @@ def _request(reader, api, account, intent):
     order = {
         "action": api.TRADE_ACTION_DEAL, "symbol": symbol, "volume": float(volume),
         "type": api.ORDER_TYPE_BUY if side == "buy" else api.ORDER_TYPE_SELL,
-        "deviation": 20, "magic": MAGIC, "comment": "QE-" + intent["id"][:24],
+        "deviation": 20, "magic": MAGIC, "comment": trade_comment(intent["id"], intent),
         "type_filling": filling,
     }
     if info.trade_exemode != 2:  # Market Execution does not require a request price.
@@ -117,6 +144,37 @@ def _request(reader, api, account, intent):
     if position is not None:
         order["position"] = position.ticket
     return order
+
+
+def _check_portfolio_book(api, intent):
+    positions = api.positions_get(symbol=intent["symbol"])
+    pending = api.orders_get(symbol=intent["symbol"])
+    actual = sorted((str(row.identifier), str(_quantity(row.volume)), row.type, row.magic)
+                    for row in positions) if positions is not None else None
+    if pending is None or pending or actual != [tuple(row) for row in intent["expected_positions"]]:
+        raise TradeBlocked("Positions or pending orders changed before sending.")
+    return positions
+
+
+def _check_portfolio_size(reader, api, account, intent, positions):
+    symbol = intent["symbol"]
+    info = api.symbol_info(symbol)
+    if info is None or Decimal(str(info.trade_contract_size)) != Decimal(intent["contract_size"]):
+        raise TradeBlocked("The verified MT5 contract size changed before sending.")
+    if not isfinite(account.equity) or Decimal(str(account.equity)) < Decimal(intent["capital_commitment"]):
+        raise TradeBlocked("Account equity no longer covers the effective portfolio reservations.")
+    tick = _fresh_tick(reader, api, symbol)
+    instrument = Instrument(info.trade_contract_size, info.volume_min, info.volume_step, info.volume_max)
+    target = instrument.target_lots(Decimal(intent["target_notional"]), tick.ask)
+    buying = intent["action"] == "buy"
+    if any(row.type != (api.POSITION_TYPE_BUY if buying else api.POSITION_TYPE_SELL) for row in positions):
+        raise TradeBlocked("Close the opposite position before increasing portfolio exposure.")
+    ending = sum((_quantity(row.volume) for row in positions), _quantity(intent["volume"]))
+    limit = Decimal(str(getattr(info, "volume_limit", 0)))
+    if not limit.is_finite() or limit < 0 or (limit and ending > limit):
+        raise TradeBlocked("The resulting exposure exceeds the MT5 symbol volume limit.")
+    if (target > 0) != buying or ending > abs(target):
+        raise TradeBlocked("The current quote no longer supports the order within the portfolio allocation.")
 
 
 def send_market_order(reader: MT5Reader, intent: dict) -> dict:
@@ -138,15 +196,15 @@ def send_market_order(reader: MT5Reader, intent: dict) -> dict:
                     rows = api.positions_get(ticket=int(intent["ticket"]))
                     if (rows is None or len(rows) != 1 or rows[0].symbol != intent["symbol"]
                             or rows[0].magic != MAGIC or str(rows[0].identifier) != intent["position_id"]
+                            or ("position_side" in intent and rows[0].type != intent["position_side"])
                             or _quantity(rows[0].volume) != _quantity(intent.get("expected_volume", intent["volume"]))):
                         raise TradeBlocked("The protected position changed before sending.")
+                    if intent.get("execution_until"):
+                        _check_portfolio_book(api, intent)
                 if intent["action"] in ("buy", "sell"):
-                    positions = api.positions_get(symbol=intent["symbol"])
-                    pending = api.orders_get(symbol=intent["symbol"])
-                    actual = sorted((str(row.identifier), str(_quantity(row.volume)), row.type, row.magic)
-                                    for row in positions) if positions is not None else None
-                    if pending is None or pending or actual != [tuple(row) for row in intent["expected_positions"]]:
-                        raise TradeBlocked("Positions or pending orders changed before sending.")
+                    positions = _check_portfolio_book(api, intent)
+                    if "target_notional" in intent:
+                        _check_portfolio_size(reader, api, account, intent, positions)
                     projected = getattr(check, "equity", None)
                     if projected is None or not isfinite(projected) or projected <= intent["equity_floor"]:
                         raise TradeBlocked("The order check did not verify sufficient equity above the loss floor.")
@@ -156,6 +214,8 @@ def send_market_order(reader: MT5Reader, intent: dict) -> dict:
                 or account.equity <= intent["equity_floor"]
             ):
                 raise TradeBlocked("The account changed after the order check. Confirm a new order.")
+            if expiry and datetime.now(timezone.utc) >= datetime.fromisoformat(expiry):
+                raise TradeBlocked("The execution window closed before sending.")
             result = api.order_send(request)
             if result is None:
                 return {"status": "UNKNOWN"}

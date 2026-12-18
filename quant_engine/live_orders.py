@@ -7,9 +7,15 @@ import re
 
 from .engine import RevisionConflict
 from .mt5_adapter import MT5Unavailable
-from .mt5_execution import MAGIC, TradeBlocked, _quantity, broker_permissions
+from .mt5_execution import MAGIC, TradeBlocked, _quantity, broker_permissions, portfolio_order_comment, portfolio_tag, trade_comment
 from .mt5_worker import MT5Busy
 from .trading_blackouts import blackout_status
+
+
+_UNRESOLVED = """(state IN ('PREPARED','UNKNOWN','PARTIAL') OR (
+    state='DONE' AND json_extract(evidence,'$.source')='portfolio_market'
+    AND json_extract(evidence,'$.result.reconciled')=0
+))"""
 
 
 def order_input(body):
@@ -37,14 +43,21 @@ def _unique_tickets(rows):
     )
 
 
+def _deal_order(deal):
+    return (deal.get("time_msc") or (deal.get("time") or 0) * 1000, int(deal["ticket"]))
+
+
 class LiveOrders:
     def __init__(self, storage):
         self.storage = storage
 
     @staticmethod
     def _result(row):
+        evidence = json.loads(row["evidence"])
+        request = evidence.get("request", {})
+        tags = {key: request[key] for key in ("broker_comment", "portfolio_tags") if key in request}
         return {"id": row["intent_id"], "symbol": row["symbol"], "action": row["action"],
-                "requested_volume": row["volume"], "status": row["state"], **json.loads(row["evidence"]).get("result", {})}
+                "requested_volume": row["volume"], "status": row["state"], **tags, **evidence.get("result", {})}
 
     def reconcile(self, profile_id, snapshot):
         positions, orders, deals = (snapshot.get(key) for key in ("positions", "orders", "deals"))
@@ -52,7 +65,7 @@ class LiveOrders:
             return {"current": False, "reason": "MT5 returned an incomplete broker snapshot."}
         with self.storage.connect(write=True) as connection:
             pending = connection.execute(
-                "SELECT * FROM broker_intents WHERE account_id=? AND state IN ('PREPARED','UNKNOWN','PARTIAL')",
+                f"SELECT * FROM broker_intents WHERE account_id=? AND {_UNRESOLVED}",
                 (profile_id,),
             ).fetchall()
             for row in pending:
@@ -67,29 +80,44 @@ class LiveOrders:
                             (json.dumps({"reconciled": True, "pending_order_absent": True}), row["intent_id"]),
                         )
                     continue
+                receipt = evidence.get("result", {})
+                order = receipt.get("order")
+                comment = trade_comment(row["intent_id"], request)
                 matches = [deal for deal in deals if deal.get("magic") == MAGIC
-                           and deal.get("comment") == "QE-" + row["intent_id"][:24]
+                           and (deal.get("order") == order if order not in (None, "0") else deal.get("comment") == comment)
                            and deal.get("symbol") == row["symbol"] and deal.get("type") in (0, 1)
                            and (not request.get("position_id") or deal.get("position_id") == request["position_id"])
                            and (row["action"] == "close" or deal["type"] == (0 if row["action"] == "buy" else 1))]
                 if (not matches or len({deal.get("order") for deal in matches}) != 1
                         or matches[0].get("order") in (None, "0") or any(deal.get("volume") is None for deal in matches)):
                     continue
-                filled = sum((Decimal(str(deal["volume"])) for deal in matches), Decimal(0))
+                try:
+                    filled = sum((_quantity(deal["volume"]) for deal in matches), Decimal(0))
+                except TradeBlocked:
+                    continue
                 broker_order = matches[0]["order"]
-                receipt = evidence.get("result", {})
+                if (receipt.get("order") not in (None, "0", broker_order)
+                        or any(order["ticket"] == broker_order for order in orders)):
+                    continue
                 partial = (
                     row["state"] == "PARTIAL" and receipt.get("order") == broker_order
-                    and receipt.get("volume") is not None and filled == Decimal(str(receipt["volume"]))
-                    and 0 < filled < Decimal(row["volume"]) and not any(order["ticket"] == broker_order for order in orders)
+                    and receipt.get("volume") is not None and 0 < Decimal(str(receipt["volume"])) <= filled
+                    < Decimal(row["volume"])
                 )
                 if filled != Decimal(row["volume"]) and not partial:
                     continue
-                result = {"order": broker_order, "volume": float(filled), "reconciled": True, "partial": partial}
+                if evidence["source"] == "portfolio_market":
+                    try:
+                        if not self._portfolio_fill_observed(row["action"], request, positions, deals, matches, filled):
+                            continue
+                    except (KeyError, TradeBlocked):
+                        continue
+                result = {**receipt, "order": broker_order, "volume": float(filled),
+                          "reconciled": True, "partial": partial}
                 connection.execute("UPDATE broker_intents SET state='DONE', evidence=? WHERE intent_id=?",
                                    (json.dumps({**evidence, "result": result}), row["intent_id"]))
             unresolved = connection.execute(
-                "SELECT count(*) FROM broker_intents WHERE account_id=? AND state IN ('PREPARED','UNKNOWN','PARTIAL')",
+                f"SELECT count(*) FROM broker_intents WHERE account_id=? AND {_UNRESOLVED}",
                 (profile_id,),
             ).fetchone()[0]
         return {
@@ -98,6 +126,37 @@ class LiveOrders:
             "observed_at": snapshot["account"]["observed_at"],
             "reason": "An order outcome is unresolved in MT5." if unresolved else "Broker snapshot and order journal reconciled.",
         }
+
+    @staticmethod
+    def _portfolio_fill_observed(action, request, positions, deals, matches, filled):
+        if action == "close":
+            position_id = request.get("position_id")
+            side = request.get("position_side")
+            if not position_id or any(deal.get("entry") != 1 or (side is not None and deal["type"] == side)
+                                      for deal in matches):
+                return False
+            last_fill = max(map(_deal_order, matches))
+            later_exits = sum(
+                (_quantity(deal["volume"]) for deal in deals if deal.get("position_id") == position_id
+                 and deal.get("entry") in (1, 3) and deal.get("type") == matches[0]["type"]
+                 and _deal_order(deal) > last_fill),
+                Decimal(0),
+            )
+            remaining = _quantity(request["expected_volume"]) - filled - later_exits
+            side = 1 - matches[0]["type"]
+        else:
+            position_id = matches[0]["order"]
+            if any(deal.get("entry") != 0 or deal.get("position_id") != position_id for deal in matches):
+                return False
+            side = 0 if action == "buy" else 1
+            exited = sum((_quantity(deal["volume"]) for deal in deals if deal.get("position_id") == position_id
+                          and deal.get("entry") in (1, 3) and deal.get("type") == 1 - side), Decimal(0))
+            remaining = filled - exited
+        actual = [row for row in positions if row.get("identifier") == position_id]
+        if len(actual) > 1 or remaining < 0:
+            return False
+        return (not actual if remaining == 0 else
+                bool(actual) and actual[0].get("type") == side and _quantity(actual[0]["volume"]) == remaining)
 
     def submit(self, profile, intent, reader, snapshot, risk, *, protective=False, portfolio=False):
         identity = profile["id"]
@@ -120,12 +179,18 @@ class LiveOrders:
                 raise TradeBlocked("A protective request must close exposure or cancel an order.")
             if portfolio and (protective or not intent.get("execution_until") or not intent.get("allocation_id")):
                 raise TradeBlocked("A portfolio request requires a valid allocation and execution window.")
-            if portfolio and opens and connection.execute(
-                "SELECT 1 FROM portfolios WHERE sha256=? AND deleted_at IS NULL", (intent.get("portfolio_sha"),),
-            ).fetchone() is None:
-                raise TradeBlocked("The portfolio was deleted before its order could be dispatched.")
+            if portfolio:
+                members = sorted(intent.get("allocation_deltas") or [intent["allocation_id"]])
+                intent = {**intent, "broker_comment": portfolio_order_comment(intent["id"], members),
+                          "portfolio_tags": {key: portfolio_tag(key) for key in members}}
+            if portfolio and opens:
+                revisions = intent.get("portfolio_shas", [intent.get("portfolio_sha")])
+                if not revisions or any(connection.execute(
+                    "SELECT 1 FROM portfolios WHERE sha256=? AND deleted_at IS NULL", (revision,),
+                ).fetchone() is None for revision in revisions):
+                    raise TradeBlocked("A portfolio was deleted before its order could be dispatched.")
             if connection.execute(
-                "SELECT 1 FROM broker_intents WHERE account_id=? AND symbol=? AND state IN ('PREPARED','UNKNOWN','PARTIAL')",
+                f"SELECT 1 FROM broker_intents WHERE account_id=? AND symbol=? AND {_UNRESOLVED}",
                 (identity, intent["symbol"]),
             ).fetchone():
                 raise TradeBlocked("An earlier order for this symbol is unresolved. Check its result in MT5 before sending another.")
@@ -165,6 +230,8 @@ class LiveOrders:
             result = {"status": "UNKNOWN"}
         status = result["status"]
         result = {key: value for key, value in result.items() if key != "status"}
+        if portfolio and status == "DONE":
+            result["reconciled"] = False
         with self.storage.connect(write=True) as connection:
             connection.execute(
                 "UPDATE broker_intents SET state=?, evidence=json_set(evidence, '$.result', json(?)) "

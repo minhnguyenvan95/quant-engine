@@ -21,8 +21,8 @@ function start(command, args) {
   return child;
 }
 
-async function until(check) {
-  for (let attempt = 0; attempt < 150; attempt++) {
+async function until(check, attempts = 150) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const result = await check();
     if (result) return result;
     await setTimeout(100);
@@ -174,9 +174,22 @@ try {
   })()`), true);
   await evaluate("document.querySelector('[data-page=risk]').click(); document.querySelector('#risk-form button').click()");
   await until(() => evaluate("document.querySelector('#status').textContent.includes('Risk limits saved')"));
-  await evaluate("document.querySelector('[data-page=replay]').click(); document.querySelector('#replay-form button').click()");
+  await evaluate("document.querySelector('[data-page=replay]').click()");
   assert.equal(await evaluate("document.querySelector('.account-select').hidden"), true);
-  await until(() => evaluate("!document.querySelector('#replay-result').hidden"));
+  assert.equal(await evaluate("document.querySelector('#replay-source').value"), "archive");
+  assert.equal(await evaluate(`(() => {
+    const run = document.querySelector('#replay-form button');
+    run.click();
+    return run.disabled && !document.querySelector('#replay-progress').hidden;
+  })()`), true);
+  await until(() => evaluate("!document.querySelector('#replay-result').hidden || !document.querySelector('#status').hidden"), 450);
+  if (await evaluate("document.querySelector('#replay-result').hidden")) {
+    assert.match(await evaluate("document.querySelector('#status').textContent"), /Local history is missing/);
+    await evaluate("configureReplay('demo'); document.querySelector('#replay-form button').click()");
+    await until(() => evaluate("!document.querySelector('#replay-result').hidden"));
+  } else {
+    assert.match(await evaluate("document.querySelector('#replay-detail').textContent"), /US100\.cash_M1_202101212200_202612112349\.csv/);
+  }
   assert.match(await evaluate("document.querySelector('#replay-metrics').textContent"), /Final Equity/);
   assert.match(await evaluate("document.querySelector('#replay-chart:not([hidden])').previousElementSibling.textContent"), /USD/);
   assert.match(await evaluate("document.querySelector('#replay-drawdown-chart:not([hidden])').previousElementSibling.textContent"), /%/);
@@ -187,7 +200,11 @@ try {
       if (url !== "/api/replay/profile") return fetchOriginal(url, init);
       window.fetch = fetchOriginal;
       window.replayRequest = JSON.parse(init.body);
-      return Promise.resolve(new Response(JSON.stringify(state.replay)));
+      return Promise.resolve(new Response(JSON.stringify({
+        ...state.replay,
+        archive: undefined,
+        mt5_history: { symbol: "US100.cash", cached_bars: 20, downloaded_bars: 10 },
+      })));
     };
     state.profiles = [{ id: "replay-test", name: "MT5" }];
     configureReplay("profile", "replay-test");
@@ -199,6 +216,7 @@ try {
   const replayRequest = await until(() => evaluate("window.replayRequest"));
   assert.equal(replayRequest.start_utc, "2026-12-01T15:26:00.000Z");
   assert.equal(replayRequest.end_utc, "2026-12-17T15:26:00.000Z");
+  await until(() => evaluate("document.querySelector('#replay-detail').textContent.includes('Candles from Local Cache')"));
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   await evaluate("document.querySelector('[data-page=overview]').click()");
   assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
