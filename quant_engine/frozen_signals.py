@@ -104,6 +104,20 @@ class _GraphRuntime(alpha._SignalRuntime):
 class FrozenSignals:
     plan: dict
     edges: dict
+    account_config: dict
+    account_limits: dict
+
+    def replay(self, m1, *, initial_equity, close_at_end):
+        bars, _ = alpha.tradable_bars(m1.loc[m1.index >= alpha.INCEPTION])
+        if bars.empty:
+            raise ValueError("No tradable M1 candles in the replay range")
+        target, gross = alpha.plan_exposures(self.plan, _GraphRuntime(bars, self.edges), bars)
+        config = {**self.account_config, "initial_equity": initial_equity}
+        limits = alpha.Limits(**self.account_limits)
+        market = alpha.market_inputs(bars, config)
+        account = alpha.simulate_account(market, target, config, limits, close_at_end=close_at_end,
+                                         rebalance=self.plan["rebalance"])
+        return alpha._replay_frame(bars.index, target, gross, account)
 
     def verify_development(self, archive, metadata):
         verification = metadata["VERIFICATION"]
@@ -154,7 +168,7 @@ def load_frozen_signals(source: bytes):
     alpha.plan_weights(plan)
     if any(root not in graph["dispatch"] for root in plan["run_ids"]):
         raise ValueError("Missing portfolio dispatch for a root edge")
-    return FrozenSignals(plan, edges)
+    return FrozenSignals(plan, edges, artifact.metadata["ACCOUNT_CONFIG"], artifact.metadata["ACCOUNT_LIMITS"])
 
 
 @lru_cache(maxsize=32)

@@ -9,6 +9,10 @@ __pycache__/
 config/profiles/*.json
 config/backups/
 config/locks/
+config/live-dispatch.lock
+config/mt5-monitor.lock
+config/mt5-monitor.log
+config/profile-*.lock
 config/live-feed/
 data/*.csv
 .runtime/

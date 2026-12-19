@@ -250,6 +250,7 @@
     <section id="replay" class="page" hidden>
       <form class="panel settings" id="replay-form">
         <h2>Run Historical Replay</h2>
+        <label>Portfolio revision<select id="replay-portfolio" name="portfolio_sha256" required></select></label>
         <label>Initial equity (USD)<input name="initial_equity" type="number" min="1" step="0.01" value="100000" required></label>
         <label>Data source
           <select id="replay-source" name="source">

@@ -1,6 +1,9 @@
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from quant_engine.artifacts import BUNDLED_PATH, BUNDLED_SHA256
 from quant_engine.registry import PortfolioRegistry
@@ -13,7 +16,10 @@ class RegistryTests(unittest.TestCase):
             database = Path(directory) / "test.sqlite3"
             registry = PortfolioRegistry(Storage(database))
             source = BUNDLED_PATH.read_bytes() + b"\n# alternate revision\n"
-            revision = registry.register(source)
+            with patch("quant_engine.registry.subprocess.run", wraps=subprocess.run) as run:
+                revision = registry.register(source)
+            self.assertEqual(run.call_args.kwargs["creationflags"],
+                             subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             self.assertFalse(revision["executable"])
             self.assertEqual(registry.register(source), revision)
             reopened = PortfolioRegistry(Storage(database))

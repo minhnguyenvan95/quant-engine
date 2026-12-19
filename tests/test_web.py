@@ -1,8 +1,10 @@
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 import json
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -18,8 +20,13 @@ from quant_engine.demo import demo_bars
 from quant_engine.mt5_adapter import MT5Unavailable
 from quant_engine.mt5_usage import account_key
 from quant_engine.mt5_worker import MT5Busy
-from quant_engine.remote import remote_handler
+from quant_engine.remote import main as remote_main, remote_handler
 from quant_engine.web import REPLAY_ARCHIVE, WebApplication, handler_for
+
+
+REMOTE_USERNAME = "test-user"
+REMOTE_PASSWORD = "test-only-password"
+REMOTE_AUTHORIZATION = "Basic " + b64encode(f"{REMOTE_USERNAME}:{REMOTE_PASSWORD}".encode()).decode()
 
 
 class WebTests(unittest.TestCase):
@@ -70,45 +77,80 @@ class WebTests(unittest.TestCase):
         self.assertEqual(replay["strategy_portfolio"]["sha256"], BUNDLED_SHA256)
         self.assertEqual(replay["strategy_portfolio"]["portfolio_id"], "p_e8c496f237fcec520c91")
 
-    def test_remote_tunnel_authenticates_and_forwards_same_origin_requests(self):
-        host = "example.trycloudflare.com"
-        origin = f"https://{host}"
-        key = "test-only-remote-key-not-for-use-abroad"
-        server = ThreadingHTTPServer(("127.0.0.1", 0), remote_handler(origin, key, self.server.server_port))
+    def test_remote_startup_writes_a_shortcut_without_credentials(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            password_file = root / "password.txt"
+            password_file.write_text(REMOTE_PASSWORD + "\n", encoding="utf-8-sig")
+            shortcut = root / "Quant Engine.url"
+            origin = "https://example.trycloudflare.com"
+            args = ["quant_engine.remote", "--port", "0", "--origin", origin, "--username", REMOTE_USERNAME,
+                    "--password-file", str(password_file), "--shortcut", str(shortcut)]
+            with (
+                patch("sys.argv", args),
+                patch("sys.stdout", StringIO()) as output,
+                patch.object(ThreadingHTTPServer, "serve_forever"),
+            ):
+                remote_main()
+            self.assertEqual(output.getvalue(), f"Quant Engine remote access | {origin}\n")
+            self.assertEqual(shortcut.read_text(encoding="ascii"), f"[InternetShortcut]\nURL={origin}/\n")
+
+    def start_remote_server(self, origin):
+        handler = remote_handler(origin, REMOTE_USERNAME, REMOTE_PASSWORD, self.server.server_port)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.addCleanup(server.server_close)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def test_remote_tunnel_accepts_credentials_when_hostname_changes(self):
+        port = self.start_remote_server(None)
+        for host in ("first.trycloudflare.com", "new-tunnel.example.com:443"):
+            with self.subTest(host=host), closing(HTTPConnection("127.0.0.1", port, timeout=8)) as connection:
+                connection.request("GET", "/api/config/risk", headers={"Host": host})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 401)
+                response.read()
+                connection.request("GET", "/api/config/risk", headers={"Host": host, "Authorization": REMOTE_AUTHORIZATION})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                response.read()
+
+    def test_remote_tunnel_authenticates_and_forwards_same_origin_requests(self):
+        host = "example.trycloudflare.com"
+        origin = f"https://{host}"
+        port = self.start_remote_server(origin)
 
         def remote_request(method, path, body=None, **headers):
-            with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=8)) as connection:
+            with closing(HTTPConnection("127.0.0.1", port, timeout=8)) as connection:
                 connection.request(method, path, body, {"Host": host, **headers})
                 response = connection.getresponse()
                 return response.status, response.getheaders(), response.read()
 
-        status, _, landing = remote_request("GET", "/")
+        for path in ("/", "/open", "/app.js", "/api/config/risk"):
+            status, headers, _ = remote_request("GET", path)
+            self.assertEqual(status, 401)
+            self.assertEqual(dict(headers)["WWW-Authenticate"], 'Basic realm="Quant Engine", charset="UTF-8"')
+        wrong_password = "Basic " + b64encode(f"{REMOTE_USERNAME}:wrong".encode()).decode()
+        self.assertEqual(remote_request("GET", "/", Authorization=wrong_password)[0], 401)
+        self.assertEqual(remote_request("GET", "/", Cookie="__Host-quant-engine=old-session")[0], 401)
+
+        auth = {"Authorization": REMOTE_AUTHORIZATION}
+        status, headers, _ = remote_request("GET", "/open", **auth)
+        self.assertEqual(status, 302)
+        self.assertEqual(dict(headers)["Location"], "/#")
+        status, headers, dashboard = remote_request("GET", "/", **auth)
         self.assertEqual(status, 200)
-        self.assertIn(b"/_access.js", landing)
-        self.assertNotIn(key.encode(), landing)
-        self.assertEqual(remote_request("GET", "/open")[2], landing)
-        self.assertEqual(remote_request("GET", "/api/config/risk")[0], 401)
-        login_headers = {"X-Quant-Engine": "1", "Content-Type": "text/plain"}
-        self.assertEqual(remote_request("POST", "/_access", key, Origin="https://other.example", **login_headers)[0], 403)
-        self.assertEqual(remote_request("POST", "/_access", "x" * len(key), Origin=origin, **login_headers)[0], 401)
-        status, response_headers, _ = remote_request("POST", "/_access", key, Origin=origin, **login_headers)
-        self.assertEqual(status, 200)
-        session = dict(response_headers)["Set-Cookie"]
-        self.assertIn("; Secure; HttpOnly; SameSite=Strict", session)
-        cookie = session.split(";", 1)[0]
-        tampered = cookie[:-1] + ("0" if cookie[-1] != "0" else "1")
-        self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=tampered)[0], 401)
-        self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=cookie)[0], 200)
-        self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=cookie, Host="other.example")[0], 403)
-        with patch("quant_engine.remote.time", return_value=datetime.now(timezone.utc).timestamp() + 8 * 24 * 3600):
-            self.assertEqual(remote_request("GET", "/api/config/risk", Cookie=cookie)[0], 401)
+        self.assertIn(b'lang="en"', dashboard)
+        self.assertNotIn("Set-Cookie", dict(headers))
+        self.assertEqual(remote_request("GET", "/_access.js", **auth)[0], 404)
+        self.assertEqual(remote_request("POST", "/_access", "{}", Origin=origin, **auth, **{"X-Quant-Engine": "1"})[0], 404)
+        self.assertEqual(remote_request("GET", "/api/config/risk", Host="other.example", **auth)[0], 403)
         path = "/api/replay/demo"
         body = json.dumps({"initial_equity": 100_000})
-        headers = {"Cookie": cookie, "Content-Type": "application/json", "X-Quant-Engine": "1"}
+        self.assertEqual(remote_request("POST", path, body, Origin=origin, **auth)[0], 403)
+        headers = {**auth, "Content-Type": "application/json", "X-Quant-Engine": "1"}
         self.assertEqual(remote_request("POST", path, body, Origin="https://other.example", **headers)[0], 403)
         code, _, response = remote_request("POST", path, body, Origin=origin, **headers)
         self.assertEqual(code, 200)
@@ -143,6 +185,17 @@ class WebTests(unittest.TestCase):
                 with patch("quant_engine.web.alpha.load_mt5") as load:
                     self.assertEqual(self.request("POST", path, body), (200, replay))
                     load.assert_not_called()
+
+                source = BUNDLED_PATH.read_bytes().replace(b'"target_exposure": 1.0', b'"target_exposure": 0.5', 1)
+                alternate = self.application.registry.register(source)
+                try:
+                    code, selected = self.request("POST", path, {**body, "portfolio_sha256": alternate["sha256"]})
+                    self.assertEqual(code, 200)
+                    self.assertEqual(selected["strategy_portfolio"]["sha256"], alternate["sha256"])
+                    self.assertNotEqual(selected["summary"]["turnover"], replay["summary"]["turnover"])
+                    self.assertEqual(self.request("POST", path, body), (200, replay))
+                finally:
+                    self.application.registry.delete(alternate["sha256"])
 
                 export.iloc[:-1].to_csv(archive, sep="\t", index=False)
                 code, updated = self.request("POST", path, body)

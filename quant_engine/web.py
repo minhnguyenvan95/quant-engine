@@ -5,9 +5,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic
@@ -36,7 +39,7 @@ from .live_feed import (MAX_ARCHIVE_BYTES, SYMBOL, archive_digest, contract_snap
                         load_archive, match_broker_clock, publish_archive)
 from .live_orders import LiveOrders, order_input
 from .mt5_execution import TradeBlocked, broker_permissions, portfolio_tag
-from .monitor import ConnectedMonitor
+from .monitor import ConnectedMonitor, MonitorSnapshots
 from .registry import PortfolioRegistry
 from .risk import RiskPolicy
 from .simulator import simulate_history
@@ -68,16 +71,15 @@ class WebApplication:
         self.connected_risk = ConnectedDailyRisk(self.observations.path)
         self.live_orders = LiveOrders(self.storage)
         self.trading_blackouts = TradingBlackouts(self.storage)
-        self._blackout_dispatch_lock = Lock()
         self.connected_protection = ConnectedProtection(self.storage, self.live_orders)
         self.feed_directory = self.configuration.root / "live-feed"
         self.connected_portfolio = ConnectedPortfolio(self.storage, self.registry, self.feed_directory, self.live_orders)
-        self._mt5_locks: dict[str, Lock] = {}
-        self._mt5_lock_guard = Lock()
         self._mt5_latest: dict[str, tuple[int, int, float, dict]] = {}
         self._display_latest: dict[str, tuple[str, int, int, dict]] = {}
         self._post_trade_refresh: dict[str, int] = {}
-        self.monitor: ConnectedMonitor | None = None
+        self.monitor: ConnectedMonitor | MonitorSnapshots | None = None
+        self.monitor_snapshots: MonitorSnapshots | None = None
+        self.allow_automation = True
         if self.simulation_enabled() and not self.engine.accounts():
             demo = self.engine.create_account("Simulation Account", 100_000)
             if any(portfolio["sha256"] == BUNDLED_SHA256 for portfolio in self.registry.list()):
@@ -86,16 +88,33 @@ class WebApplication:
     def simulation_enabled(self):
         return self.configuration.global_settings()["mode"] == "simulation"
 
-    def replay_archive(self, initial_equity):
+    def replay_strategy(self, sha256=None, *, profile_id=None):
+        if sha256 is None:
+            profiles = [self.configuration.profile(profile_id)] if profile_id else self.configuration.profiles()
+            allocated = {row["sha256"] for profile in profiles for row in profile["allocations"] if row["enabled"]}
+            candidates = allocated or {item["sha256"] for item in self.registry.list() if item["signal_compatible"]}
+            if not allocated and BUNDLED_SHA256 in candidates:
+                candidates = {BUNDLED_SHA256}
+            if len(candidates) != 1:
+                raise TradeBlocked("Select a compatible portfolio revision to replay.")
+            sha256 = candidates.pop()
+        if not isinstance(sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", sha256):
+            raise TradeBlocked("Select a valid portfolio revision to replay.")
+        item = self.registry.get(sha256)
+        if not item["signal_compatible"]:
+            raise TradeBlocked("This portfolio revision has no compatible frozen replay.")
+        return {"portfolio_id": item["portfolio_id"], "sha256": sha256}, self.registry.signal_adapter(sha256)
+
+    def replay_archive(self, initial_equity, portfolio, strategy):
         # Serialize archive runs and retain only the last chart and summary.
         with self._replay_lock:
             revision = REPLAY_ARCHIVE.stat()
-            key = (REPLAY_ARCHIVE, revision.st_size, revision.st_mtime_ns, initial_equity)
+            key = (REPLAY_ARCHIVE, revision.st_size, revision.st_mtime_ns, initial_equity, portfolio["sha256"])
             if self._last_archive_replay and self._last_archive_replay[0] == key:
                 return self._last_archive_replay[1]
-            zone = alpha.ACCOUNT_CONFIG["source_timezone"]
+            zone = strategy.account_config["source_timezone"]
             bars = alpha.load_mt5(REPLAY_ARCHIVE, source_timezone=zone)
-            result = replay_response(bars, initial_equity)
+            result = replay_response(bars, initial_equity, portfolio, strategy)
             result["archive"] = {
                 "filename": REPLAY_ARCHIVE.name,
                 "source_timezone": zone,
@@ -120,7 +139,8 @@ class WebApplication:
         if type(rate) not in (int, float) or not 0 < rate < 100:
             raise ValueError("Invalid daily loss threshold")
         policy = {**settings["risk"], "daily_loss_pct": rate}
-        self.configuration.write_global({**settings, "risk": policy}, expected_revision=body["revision"])
+        with self._dispatch_lock():
+            self.configuration.write_global({**settings, "risk": policy}, expected_revision=body["revision"])
         return self.global_risk()
 
     def profiles(self):
@@ -229,11 +249,18 @@ class WebApplication:
     def _display_snapshot(self, profile, now, *, max_age=DISPLAY_SNAPSHOT_MAX_AGE, settings_revision=None):
         cached = self._display_latest.get(profile["id"])
         identity = account_key(profile["server"], profile["login"])
-        if not cached or cached[:2] != (identity, profile["revision"]):
+        snapshot = None
+        if cached and cached[:2] == (identity, profile["revision"]) and (
+            settings_revision is None or cached[2] == settings_revision
+        ):
+            snapshot = cached[3]
+        if isinstance(self.monitor, MonitorSnapshots):
+            current = self.configuration.global_settings()["revision"] if settings_revision is None else settings_revision
+            shared = self.monitor.snapshot(profile, current)
+            if shared and (snapshot is None or shared["account"]["observed_at"] >= snapshot["account"]["observed_at"]):
+                snapshot = shared
+        if snapshot is None:
             return None
-        if settings_revision is not None and cached[2] != settings_revision:
-            return None
-        snapshot = cached[3]
         observed = datetime.fromisoformat(snapshot["account"]["observed_at"])
         return snapshot if 0 <= (now - observed).total_seconds() < max_age else None
 
@@ -282,8 +309,17 @@ class WebApplication:
             return self._dashboard(profile_id, fresh=True, observer=observer, protect=True)
 
     def _profile_lock(self, profile_id):
-        with self._mt5_lock_guard:
-            return self._mt5_locks.setdefault(profile_id, Lock())
+        if not re.fullmatch(r"[a-f0-9]{32}", profile_id):
+            raise KeyError("Unknown profile")
+        return _hold_lock(self.configuration.root / f"profile-{profile_id}.lock", monotonic() + 4)
+
+    def _dispatch_lock(self):
+        return _hold_lock(self.configuration.root / "live-dispatch.lock", monotonic() + 4)
+
+    def _verify_dispatch_revision(self, profile, settings):
+        if (self.configuration.global_settings()["revision"] != settings["revision"]
+                or self.configuration.profile(profile["id"])["revision"] != profile["revision"]):
+            raise RevisionConflict("Trading configuration changed during the MT5 observation")
 
     def _dashboard(self, profile_id, *, fresh=False, observer=None, protect=False):
         profile = self.configuration.get_approved_profile(profile_id)
@@ -312,17 +348,21 @@ class WebApplication:
         risk = self.connected_risk.evaluate(profile, snapshot, daily_loss_pct=settings["risk"]["daily_loss_pct"])
         reconciliation = self.live_orders.reconcile(profile_id, snapshot)
         protection = self.connected_protection.state(profile_id)
-        if protect and settings["mode"] == "live" and profile["execution_mode"] == "live":
-            protection = self.connected_protection.observe(
-                profile, snapshot, risk, reconciliation, self.mt5_reader(profile_id),
-            )
+        if protect and self.allow_automation and settings["mode"] == "live" and profile["execution_mode"] == "live":
+            with self._dispatch_lock():
+                self._verify_dispatch_revision(profile, settings)
+                protection = self.connected_protection.observe(
+                    profile, snapshot, risk, reconciliation, self.mt5_reader(profile_id),
+                )
             if protection.get("last_outcome"):
                 reconciliation = {**reconciliation, "current": False,
                                   "reason": "A fresh broker snapshot is required after the protection request."}
         if protection.get("phase") == "flattening" and risk["phase"] == "active":
             risk = {**risk, "phase": "blocked_unverified", "reason_code": "protection_reconciliation_pending",
                     "reason": "New exposure is locked until the previous protective liquidation is reconciled."}
-        live_worker = self.monitor is not None and settings["mode"] == "live"
+        live_worker = self.allow_automation and self.monitor is not None and settings["mode"] == "live"
+        if live_worker and isinstance(self.monitor, MonitorSnapshots):
+            live_worker = self.monitor.heartbeat({**profile, "connection_configured": True})["status"] == "ok"
         now = datetime.now(timezone.utc)
         blackout = self.trading_blackouts.status(now)
         readiness = assess_live_readiness(profile, snapshot, now=now, blackout=blackout, runtime={
@@ -335,7 +375,8 @@ class WebApplication:
         if live_worker and readiness["execution_calendar"]["status"] in {"waiting", "blackout"}:
             runtime["status"] = "paused" if readiness["execution_calendar"]["status"] == "blackout" else "waiting"
         if protect and live_worker and readiness["ready_for_arming"] and risk["phase"] == "active":
-            with self._blackout_dispatch_lock:
+            with self._dispatch_lock():
+                self._verify_dispatch_revision(profile, settings)
                 now = datetime.now(timezone.utc)
                 blackout = self.trading_blackouts.status(now)
                 runtime = self.connected_portfolio.cycle(profile, snapshot, risk, self.mt5_reader(profile_id),
@@ -362,12 +403,14 @@ class WebApplication:
         self._display_latest[profile_id] = (account_key(profile["server"], profile["login"]),
                                              profile["revision"], settings["revision"], result)
         self._post_trade_refresh.pop(profile_id, None)
+        if protect and self.monitor_snapshots is not None:
+            self.monitor_snapshots.record(profile, "ok", settings_revision=settings["revision"], snapshot=result)
         return result
 
     def trade_mt5(self, profile_id, body):
         intent = order_input(body)
         self.configuration.get_approved_profile(profile_id)
-        with self._profile_lock(profile_id):
+        with self._profile_lock(profile_id), self._dispatch_lock():
             snapshot = self._dashboard(profile_id, fresh=True)
             profile = self.configuration.get_approved_profile(profile_id)
             if profile["revision"] != intent["revision"]:
@@ -379,6 +422,8 @@ class WebApplication:
                 result = self.live_orders.submit(profile, intent, reader, snapshot, snapshot["daily_risk"])
                 if result["status"] in {"DONE", "PARTIAL", "UNKNOWN"}:
                     self._display_latest.pop(profile_id, None)
+                    if isinstance(self.monitor, MonitorSnapshots):
+                        self.monitor.clear(profile_id)
                     self._post_trade_refresh[profile_id] = profile["revision"]
                 return result
             finally:
@@ -482,7 +527,7 @@ class WebApplication:
             return self.configuration.write_profile(updated, profile_id=profile_id, expected_revision=revision)
 
     def delete_portfolio(self, sha256):
-        with self.storage.connect(write=True) as connection:
+        with self._dispatch_lock(), self.storage.connect(write=True) as connection:
             self.registry.delete(sha256, connection=connection)
             self.configuration.remove_portfolio_allocations(connection, sha256)
 
@@ -505,16 +550,13 @@ def replay_equity(value):
     return amount
 
 
-def replay_response(bars, initial_equity):
-    replay = simulate_history(bars, initial_equity)
+def replay_response(bars, initial_equity, portfolio, strategy):
+    replay = simulate_history(bars, initial_equity, strategy=strategy)
     curve = replay.equity_curve
     positions = np.unique(np.linspace(0, len(curve) - 1, min(len(curve), 500), dtype=int))
     return {
         "summary": replay.summary,
-        "strategy_portfolio": {
-            "portfolio_id": "p_e8c496f237fcec520c91",
-            "sha256": BUNDLED_SHA256,
-        },
+        "strategy_portfolio": portfolio,
         "history": [
             {"open_utc": stamp.isoformat(), "equity": row.equity, "drawdown": row.drawdown}
             for stamp, row in curve.iloc[positions].iterrows()
@@ -607,7 +649,7 @@ def handler_for(app):
             if path == "/api/trading-blackouts":
                 if self.command == "GET":
                     return self.respond(200, app.trading_blackouts.dashboard())
-                with app._blackout_dispatch_lock:
+                with app._dispatch_lock():
                     return self.respond(200, app.trading_blackouts.update(self.json_body()))
             if path == "/api/config/risk" and self.command == "POST":
                 return self.respond(200, app.update_global_risk(self.json_body()))
@@ -650,9 +692,10 @@ def handler_for(app):
                 if path == "/api/mt5/profiles":
                     return self.respond(201, app.create_profile(self.json_body()))
                 if path == "/api/replay/archive":
-                    amount = replay_equity(self.json_body()["initial_equity"])
+                    body = self.json_body()
+                    amount = replay_equity(body["initial_equity"])
                     try:
-                        return self.respond(200, app.replay_archive(amount))
+                        return self.respond(200, app.replay_archive(amount, *app.replay_strategy(body.get("portfolio_sha256"))))
                     except FileNotFoundError:
                         return self.respond(404, {
                             "error": f"Local history is missing. Place {REPLAY_ARCHIVE.name} in the data folder "
@@ -661,16 +704,18 @@ def handler_for(app):
                 if path == "/api/replay/demo":
                     if not app.simulation_enabled():
                         return self.respond(403, {"error": "Select local history, MT5 history, or an export file."})
-                    amount = replay_equity(self.json_body()["initial_equity"])
-                    return self.respond(200, replay_response(demo_bars(), amount))
+                    body = self.json_body()
+                    amount = replay_equity(body["initial_equity"])
+                    return self.respond(200, replay_response(demo_bars(), amount, *app.replay_strategy(body.get("portfolio_sha256"))))
                 if path == "/api/replay/mt5":
                     amount = replay_equity(self.headers.get("X-Initial-Equity", "100000"))
+                    portfolio, strategy = app.replay_strategy(self.headers.get("X-Portfolio-Revision"))
                     with TemporaryDirectory(dir=app.storage.path.parent) as directory:
                         upload = Path(directory) / "bars.tsv"
                         self.save_archive(upload)
-                        zone = self.headers.get("X-Source-Timezone", alpha.ACCOUNT_CONFIG["source_timezone"])
+                        zone = self.headers.get("X-Source-Timezone", strategy.account_config["source_timezone"])
                         bars = alpha.load_mt5(upload, source_timezone=zone)
-                    return self.respond(200, replay_response(bars, amount))
+                    return self.respond(200, replay_response(bars, amount, portfolio, strategy))
                 if path == "/api/replay/profile":
                     body = self.json_body()
                     amount = replay_equity(body["initial_equity"])
@@ -678,6 +723,7 @@ def handler_for(app):
                     if not symbol:
                         return self.respond(400, {"error": "Enter the MT5 symbol."})
                     reader = app.mt5_reader(body["profile_id"])
+                    portfolio, strategy = app.replay_strategy(body.get("portfolio_sha256"), profile_id=body["profile_id"])
                     try:
                         bars, stats = app.mt5_replay_history.load(
                             reader, body["profile_id"], symbol, body["start_utc"], body["end_utc"],
@@ -688,7 +734,7 @@ def handler_for(app):
                         })
                     except MT5HistoryUnavailable as exc:
                         return self.respond(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
-                    result = replay_response(bars, amount)
+                    result = replay_response(bars, amount, portfolio, strategy)
                     result["mt5_history"] = {"symbol": symbol, **stats}
                     return self.respond(200, result)
             account = re.fullmatch(r"/api/accounts/([a-f0-9]{32})(?:/(advance|allocations|risk))?", path)
@@ -748,22 +794,75 @@ def handler_for(app):
     return Handler
 
 
+def start_monitor_process(database, config_root, *, persistent):
+    try:
+        with _hold_lock(config_root / "mt5-monitor.lock", monotonic()):
+            pass
+    except MT5Busy:
+        return
+    args = [sys.executable, "-m", "quant_engine", "--mt5-worker", "--database", str(Path(database).resolve()),
+            "--config", str(config_root)]
+    if persistent:
+        args.append("--persistent-mt5-monitor")
+    detached = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                if os.name == "nt" else {"start_new_session": True})
+    with (config_root / "mt5-monitor.log").open("ab") as log:
+        subprocess.Popen(args, cwd=STATIC.parent.parent, stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=subprocess.STDOUT, **detached)
+
+
+def run_monitor(database, config_root, *, persistent):
+    with _hold_lock(config_root / "mt5-monitor.lock", monotonic()):
+        app = WebApplication(database, config_root)
+        snapshots = MonitorSnapshots(app.storage, persistent=persistent)
+        app.monitor_snapshots = snapshots
+        app.monitor = ConnectedMonitor(app, persistent=persistent, snapshots=snapshots)
+        snapshots.clear()
+        try:
+            with app.monitor:
+                print("Quant Engine MT5 monitor active", flush=True)
+                while app.monitor.thread.is_alive():
+                    app.monitor.thread.join(1)
+                raise RuntimeError("The MT5 monitor stopped unexpectedly")
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if app.monitor.thread.ident is not None:
+                app.monitor.thread.join()
+            app.connected_portfolio.close()
+            snapshots.clear()
+            app.mt5_usage.collect("", "", None)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Quant Engine MT5 and simulation web server")
+    parser = argparse.ArgumentParser(description="Quant Engine MT5 worker and web server")
     parser.add_argument("--port", default=8765, type=int)
     parser.add_argument("--database", default="quant-engine.sqlite3")
     parser.add_argument("--config", help="Directory containing global.json and profile JSON files")
-    parser.add_argument("--no-monitor", action="store_true", help="Skip periodic MT5 reads")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-monitor", action="store_true", help="Use on-demand MT5 reads in this web server")
+    mode.add_argument("--mt5-worker", action="store_true", help="Run MT5 monitoring, protection and execution only")
+    mode.add_argument("--external-monitor", action="store_true", help="Read snapshots from an independently started MT5 worker")
     parser.add_argument("--persistent-mt5-monitor", action="store_true",
                         help="Reuse an isolated Python MT5 connection per monitored account")
     args = parser.parse_args()
     config_root = Path(args.config).resolve() if args.config else Path(args.database).resolve().parent / "config"
     config_root.mkdir(parents=True, exist_ok=True)
     try:
+        if args.mt5_worker:
+            run_monitor(args.database, config_root, persistent=args.persistent_mt5_monitor)
+            return
         with _hold_lock(config_root / "web.lock", monotonic()):
             app = WebApplication(args.database, config_root)
-            app.monitor = None if args.no_monitor else ConnectedMonitor(app, persistent=args.persistent_mt5_monitor)
-            monitoring = app.monitor if app.monitor is not None else nullcontext()
+            monitoring = nullcontext()
+            if not args.no_monitor:
+                if not app.simulation_enabled() or args.external_monitor:
+                    app.monitor = MonitorSnapshots(app.storage, persistent=args.persistent_mt5_monitor)
+                    if not args.external_monitor:
+                        start_monitor_process(args.database, config_root, persistent=args.persistent_mt5_monitor)
+                else:
+                    app.allow_automation = False
+                    app.monitor = monitoring = ConnectedMonitor(app, persistent=args.persistent_mt5_monitor)
             try:
                 with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(app)) as server, monitoring:
                     print(f"Quant Engine | http://127.0.0.1:{server.server_port}", flush=True)

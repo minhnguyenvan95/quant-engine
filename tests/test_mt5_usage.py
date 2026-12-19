@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
-from subprocess import TimeoutExpired
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -40,10 +41,13 @@ class MT5UsageTests(unittest.TestCase):
     def test_worker_timeout_records_attempt_and_does_not_retry(self):
         stderr = TRACE_PREFIX + b'["call", 123, "order_send"]\n'
         usage = Mock()
-        with patch("quant_engine.mt5_worker.subprocess.run", side_effect=TimeoutExpired("worker", 25, stderr=stderr)) as run:
+        with patch("quant_engine.mt5_worker.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired("worker", 25, stderr=stderr)) as run:
             with self.assertRaises(MT5Unavailable):
                 _run_worker({"operation": "trade"}, 25, usage=usage, scope="account")
             run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["creationflags"],
+                             subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         usage.collect.assert_called_once_with("account", "trade", stderr)
 
     def test_action_failed_and_cache_metrics_keep_daily_and_rolling_counts_separate(self):

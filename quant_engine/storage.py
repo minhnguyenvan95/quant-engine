@@ -145,6 +145,14 @@ CREATE TABLE IF NOT EXISTS profile_health (
     status TEXT NOT NULL,
     checked_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mt5_monitor_snapshots (
+    profile_id TEXT PRIMARY KEY,
+    profile_revision INTEGER NOT NULL,
+    settings_revision INTEGER,
+    checked_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    snapshot TEXT
+);
 """
 
 

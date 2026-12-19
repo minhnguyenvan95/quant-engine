@@ -763,11 +763,14 @@ function zoomablePortfolioDiagram(svg) {
 function researchPeriods(metadata) {
   const periods = new Map();
   const labels = { development: "Development", validation: "Validation", continuous: "Full History" };
-  const stageKey = (label) => label.toLowerCase().trim().replace(/[^a-z0-9]+/g, "_");
+  const stageKey = (label) => {
+    const key = label.toLowerCase().trim().replace(/[^a-z0-9]+/g, "_");
+    return key === "continuous_through_validation" || key === "full_history" ? "continuous" : key;
+  };
   const verification = metadata.VERIFICATION?.periods;
   for (const period of Array.isArray(verification) ? verification : []) {
     if (typeof period?.period !== "string") continue;
-    const key = period.period === "Continuous through Validation" ? "continuous" : stageKey(period.period);
+    const key = stageKey(period.period);
     periods.set(key, [key, labels[key] ?? period.period, {
       return_pct: period.net_return_pct, max_drawdown_pct: period.max_drawdown_pct,
       sessions: period.archived_sessions || undefined,
@@ -788,6 +791,12 @@ function researchPeriods(metadata) {
 
 function researchPercent(value) {
   return Number.isFinite(value) ? percent(value) : "Unavailable";
+}
+
+function projectedDrawdown(capital, rate, currency) {
+  if (!Number.isFinite(capital) || capital < 0 || !Number.isFinite(rate)) return "Unavailable";
+  const drawdown = capital * (rate / 100);
+  return mt5Money(drawdown === 0 ? 0 : drawdown, currency);
 }
 
 function portfolioAccounts() {
@@ -1077,9 +1086,11 @@ function portfolioAllocationEditor(entry, portfolio) {
   const metrics = element("details", undefined, "funding-preview");
   metrics.append(element("summary", "Funding and historical estimates"), preview);
   const report = researchPeriods(portfolio.metadata).find(([key]) => key === "continuous")?.[2];
+  const drawdown = element("output", undefined, "muted");
 
   form.append(budgetLabel, switchField, save);
-  section.append(accountIdentity(account, mt5), portfolioAccountStatus(account, mt5, existing, portfolio), form, feedback);
+  section.append(accountIdentity(account, mt5), portfolioAccountStatus(account, mt5, existing, portfolio),
+    form, drawdown, feedback);
   if (mt5) {
     const remove = button("Remove Allocation", async () => {
       await applyChanges(async () => {
@@ -1105,6 +1116,9 @@ function portfolioAllocationEditor(entry, portfolio) {
 
   function refresh() {
     const requested = toMinorUnits(amount.value, digits);
+    const numeric = requested == null ? null : Number(requested) / (10 ** digits);
+    drawdown.textContent = "Estimated Max Drawdown (Full History) · " +
+      projectedDrawdown(numeric, report?.max_drawdown_pct, currency);
     let error = "";
     if (requested == null) error = "Enter a valid amount in the account currency.";
     else if (enabled && requested === 0n) error = "Enter a positive allocation to enable this portfolio.";
@@ -1120,7 +1134,6 @@ function portfolioAllocationEditor(entry, portfolio) {
       if (!error && available != null && proposed >= available && !disabling) {
         error = "Total reserved capital must be below the MT5 balance.";
       }
-      const numeric = requested == null ? null : Number(requested) / (10 ** digits);
       const estimate = (percentage) => numeric == null || !Number.isFinite(percentage)
         ? "Unavailable" : mt5Money(numeric * percentage / 100, currency);
       details(preview, [
@@ -1128,7 +1141,6 @@ function portfolioAllocationEditor(entry, portfolio) {
         ["Current Reserved Capital", displayMinor(allocationTotal(account, digits), digits, currency)],
         ["Reserved Capital After Change", displayMinor(proposed, digits, currency)],
         ["Estimated Historical Profit", estimate(report?.return_pct)],
-        ["Estimated Maximum Drawdown", estimate(report?.max_drawdown_pct)],
       ]);
     }
     feedback.textContent = error;
@@ -1172,7 +1184,7 @@ function portfolioAllocationEditor(entry, portfolio) {
   return section;
 }
 
-function portfolioAllocationRow(entry, portfolio, validationReturn) {
+function portfolioAllocationRow(entry, portfolio, validationReturn, fullHistoryDrawdown) {
   const { account, mt5 } = entry;
   const allocation = allocationFor(account, portfolio);
   const currency = mt5 ? account.currency ?? "USD" : "USD";
@@ -1186,6 +1198,9 @@ function portfolioAllocationRow(entry, portfolio, validationReturn) {
     element("small", allocation && Number.isFinite(validationReturn)
       ? "Projected: " + mt5Money(amount * validationReturn / 100, currency) : ""),
   );
+  if (allocation) {
+    figures.append(element("small", "Est. Max Drawdown · " + projectedDrawdown(amount, fullHistoryDrawdown, currency)));
+  }
   const toggle = allocationSwitch(account, allocation?.enabled);
   toggle.disabled = !mt5 && !portfolio.executable && !allocation?.enabled;
   toggle.addEventListener("click", () => {
@@ -1242,7 +1257,7 @@ function portfolioDetail(portfolio) {
     element("h3", "Account Allocations"), editors,
     element("h3", "Research Results"),
     table(["Period", "Sessions", "Return", "CAGR", "Maximum Drawdown", "Sharpe"], rows),
-    element("p", "Historical results come from the verified backtest. Projected profit is the validation return multiplied by the allocated capital.", "muted"),
+    element("p", "Projected profit uses the validation return. Estimated max drawdown uses the Full History drawdown rate multiplied by the initial allocation.", "muted"),
     element("h3", "Portfolio Structure"),
     zoomablePortfolioDiagram(diagram ?? portfolioTree(metadata.PORTFOLIO_TREE, metadata.EDGE_GRAPH?.nodes ?? {}, weights)),
   );
@@ -1258,7 +1273,7 @@ function portfolioCard(item) {
   const validation = metadata.RESEARCH_RESULTS?.validation;
   const stats = element("div", undefined, "portfolio-card-stats");
   for (const [label, value] of [
-    ["Historical Drawdown", researchPercent(result?.max_drawdown_pct)],
+    ["Full History Max Drawdown", researchPercent(result?.max_drawdown_pct)],
     ["Projection Basis · Validation Return", researchPercent(validation?.return_pct)],
   ]) stats.append(element("span", `${label} · ${value ?? "Unavailable"}`));
   const detail = button("View Portfolio", () => {
@@ -1267,7 +1282,7 @@ function portfolioCard(item) {
   });
   const accounts = portfolioAccounts();
   const rows = element("ul", undefined, "portfolio-account-rows");
-  rows.append(...accounts.map((entry) => portfolioAllocationRow(entry, item, validation?.return_pct)));
+  rows.append(...accounts.map((entry) => portfolioAllocationRow(entry, item, validation?.return_pct, result?.max_drawdown_pct)));
   const remove = button("Delete Portfolio", async () => {
     if (!window.confirm(`Delete ${item.portfolio_id} and remove its capital allocations?`)) return;
     await api("/api/portfolios/" + encodeURIComponent(item.sha256), { data: {} });
@@ -1358,7 +1373,7 @@ function riskForm() {
 function replayResult() {
   if (!state.replay) return;
   byId("replay-result").hidden = false;
-  const { summary, history, archive, mt5_history } = state.replay;
+  const { summary, history, archive, mt5_history, strategy_portfolio } = state.replay;
   metrics(byId("replay-metrics"), [
     ["Final Equity", money(summary.final_equity)],
     ["Return", percent(summary.return_pct)],
@@ -1369,7 +1384,10 @@ function replayResult() {
     history.map((point) => ({ ...point, drawdown: point.drawdown * 100 })));
   const facts = element("dl", undefined, "details");
   details(facts, [
-    ["Replay Portfolio", state.replay.strategy_portfolio?.portfolio_id ?? "p_e8c496f237fcec520c91"],
+    ...(strategy_portfolio ? [
+      ["Replay Portfolio", strategy_portfolio.portfolio_id],
+      ["Portfolio Revision", strategy_portfolio.sha256.slice(0, 12)],
+    ] : []),
     ...(archive ? [
       ["Data File", archive.filename],
       ["Data Range (UTC)", utc(archive.start_utc) + " – " + utc(archive.end_utc)],
@@ -1551,6 +1569,12 @@ function showPage(page) {
     state.profiles = keepCurrentAccounts(state.profiles, profiles);
     state.accounts = keepCurrentAccounts(state.accounts, accounts);
     if (state.page === "portfolios") portfolios();
+  });
+  if (page === "replay") perform(null, async () => {
+    const [portfolios, profiles] = await Promise.all([api("/api/portfolios"), api("/api/mt5/profiles")]);
+    state.portfolios = portfolios;
+    state.profiles = keepCurrentAccounts(state.profiles, profiles);
+    if (state.page === "replay") render();
   });
   if (page === "risk" && liveProfile()) perform(null, loadGlobalRisk);
   if (page === "usage") loadUsage();
@@ -1737,31 +1761,38 @@ bindForm("global-risk-form", async (data) => {
 });
 bindForm("replay-form", async (data) => {
   const progress = byId("replay-progress");
+  const replaySettings = { initial_equity: data.initial_equity, portfolio_sha256: data.portfolio_sha256 };
   progress.textContent = {
     archive: "Running replay on the local US100.cash M1 history…",
     profile: "Loading M1 history from disk and requesting missing months from MT5…",
   }[data.source] ?? "Running replay…";
   progress.hidden = false;
   try {
+    let replay;
     if (data.source === "archive") {
-      state.replay = await api("/api/replay/archive", { data: { initial_equity: data.initial_equity } });
+      replay = await api("/api/replay/archive", { data: replaySettings });
     } else if (data.source === "upload") {
       if (!data.data.size) throw new Error("Select an M1 data file.");
-      state.replay = await api("/api/replay/mt5", {
+      replay = await api("/api/replay/mt5", {
         file: data.data,
-        headers: { "X-Initial-Equity": data.initial_equity, "X-Source-Timezone": data.timezone },
+        headers: { "X-Initial-Equity": data.initial_equity, "X-Source-Timezone": data.timezone,
+          "X-Portfolio-Revision": data.portfolio_sha256 },
       });
     } else if (data.source === "profile") {
       if (!data.profile_id || !data.start_local || !data.end_local || !data.symbol) {
         throw new Error("Select an MT5 profile, symbol, and time range.");
       }
-      state.replay = await api("/api/replay/profile", { data: {
-        initial_equity: data.initial_equity, profile_id: data.profile_id, symbol: data.symbol,
+      replay = await api("/api/replay/profile", { data: {
+        ...replaySettings, profile_id: data.profile_id, symbol: data.symbol,
         start_utc: new Date(data.start_local).toISOString(), end_utc: new Date(data.end_local).toISOString(),
       } });
     } else {
-      state.replay = await api("/api/replay/demo", { data: { initial_equity: data.initial_equity } });
+      replay = await api("/api/replay/demo", { data: replaySettings });
     }
+    if (replay.strategy_portfolio?.sha256 !== replaySettings.portfolio_sha256) {
+      throw new Error("The server returned a replay for a different portfolio revision.");
+    }
+    state.replay = replay;
     if (state.page === "replay") replayResult();
   } finally {
     progress.hidden = true;
@@ -1779,6 +1810,18 @@ function configureReplay(source, profileId) {
     select.replaceChildren(...state.profiles.map((item) => new Option(item.name, item.id)));
     if (state.profiles.some((item) => item.id === current)) select.value = current;
   }
+  const profiles = source === "profile"
+    ? state.profiles.filter((item) => item.id === byId("replay-profile-select").value) : state.profiles;
+  const enabled = new Set(profiles.flatMap((item) => (item.allocations ?? [])
+    .filter((allocation) => allocation.enabled).map((allocation) => allocation.sha256)));
+  const choices = state.portfolios.filter((item) => item.signal_compatible);
+  const active = choices.filter((item) => enabled.has(item.sha256));
+  const select = byId("replay-portfolio");
+  select.replaceChildren(new Option(choices.length ? "Select a portfolio revision" : "Import a compatible portfolio first", ""), ...choices.map((item) =>
+    new Option(item.portfolio_id + " / " + item.sha256.slice(0, 12), item.sha256)));
+  select.value = choices.some((item) => item.sha256 === state.replayPortfolio) ? state.replayPortfolio
+    : (enabled.size === 1 && active.length === 1 ? active[0].sha256
+      : enabled.size === 0 && choices.length === 1 ? choices[0].sha256 : "");
 }
 
 async function loadGlobalRisk() {
@@ -1788,6 +1831,12 @@ async function loadGlobalRisk() {
 
 byId("replay-source").addEventListener("change", (event) => {
   configureReplay(event.currentTarget.value);
+});
+byId("replay-profile-select").addEventListener("change", (event) => {
+  configureReplay("profile", event.currentTarget.value);
+});
+byId("replay-portfolio").addEventListener("change", (event) => {
+  state.replayPortfolio = event.currentTarget.value;
 });
 
 window.addEventListener("resize", () => {

@@ -1,17 +1,15 @@
 """Authenticated HTTPS tunnel endpoint for an already running Quant Engine."""
 
 import argparse
+from base64 import b64encode
 from contextlib import closing
-from hmac import compare_digest, digest
+from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
-from secrets import token_hex
 from shutil import copyfileobj
-from time import time
 from urllib.parse import urlsplit
 
 from .live_feed import MAX_ARCHIVE_BYTES
@@ -25,36 +23,7 @@ _RESPONSE_HEADERS = {
     "content-type", "content-length", "cache-control", "content-security-policy", "x-content-type-options",
 }
 _CHUNK = 64 * 1024
-_SESSION = "__Host-quant-engine"
-_SESSION_SECONDS = 7 * 24 * 60 * 60
-_ACCESS_PAGE = """<!doctype html>
-<html lang="vi"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Quant Engine</title><script src="/_access.js" defer></script></head>
-<body><main><h1>Quant Engine</h1>
-<p id="message" role="status">Mở lối tắt riêng để vào Quant Engine.</p>
-</main></body></html>""".encode()
-_ACCESS_SCRIPT = """async function openPrivateLink() {
-  const key = new URLSearchParams(location.hash.slice(1)).get('access');
-  if (!key) return;
-  history.replaceState(null, '', location.pathname);
-  const message = document.querySelector('#message');
-  message.textContent = 'Đang mở Quant Engine…';
-  try {
-    const response = await fetch('/_access', {
-      method: 'POST',
-      headers: {'X-Quant-Engine': '1', 'Content-Type': 'text/plain'},
-      body: key,
-    });
-    if (response.ok) {
-      location.replace('/');
-      return;
-    }
-  } catch {}
-  message.textContent = 'Chưa mở được Quant Engine. Hãy mở lại lối tắt riêng.';
-}
-addEventListener('hashchange', openPrivateLink);
-openPrivateLink();""".encode()
+_BASIC_AUTH_CHALLENGE = 'Basic realm="Quant Engine", charset="UTF-8"'
 
 
 def _public_origin(value):
@@ -68,19 +37,15 @@ def _public_origin(value):
     return f"https://{url.hostname}"
 
 
-def remote_handler(origin, access_key, upstream_port):
-    origin = _public_origin(origin)
-    host = urlsplit(origin).netloc
-    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", access_key):
-        raise ValueError("The access key file must contain a generated URL-safe key.")
-    key = access_key.encode("ascii")
+def remote_handler(origin, username, password, upstream_port):
+    fixed_origin = _public_origin(origin) if origin is not None else None
+    if not username or ":" in username or not password or re.search(r"[\x00-\x1f\x7f]", username + password):
+        raise ValueError("Basic Auth requires a username and password without control characters or a colon in the username.")
+    expected_credentials = b64encode(f"{username}:{password}".encode("utf-8"))
     upstream_origin = f"http://127.0.0.1:{upstream_port}"
 
-    def signature(session):
-        return digest(key, f"session:{origin}:{session}".encode(), "sha256").hex()
-
     class RemoteHandler(BaseHTTPRequestHandler):
-        def send_body(self, status, body, content_type, *, cookie=None):
+        def send_body(self, status, body, content_type, *, headers=()):
             self.send_response(status)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Type", content_type)
@@ -90,40 +55,22 @@ def remote_handler(origin, access_key, upstream_port):
                              "default-src 'none'; script-src 'self'; connect-src 'self'; "
                              "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             self.send_header("Content-Length", str(len(body)))
-            if cookie:
-                self.send_header("Set-Cookie", cookie)
+            for name, value in headers:
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
         def fail(self, status, message):
             self.send_body(status, json.dumps({"error": message}).encode(), "application/json")
 
-        def has_session(self):
-            try:
-                cookies = SimpleCookie(self.headers.get("Cookie", ""))
-            except CookieError:
+        def is_authenticated(self):
+            headers = self.headers.get_all("Authorization", [])
+            if len(headers) != 1:
                 return False
-            if _SESSION not in cookies:
-                return False
-            value = cookies[_SESSION].value
-            match = re.fullmatch(r"([0-9]{1,12}\.[0-9a-f]{32})\.([0-9a-f]{64})", value)
-            if match is None:
-                return False
-            session, supplied = match.groups()
-            expires = int(session.split(".", 1)[0])
-            return 0 < expires - int(time()) <= _SESSION_SECONDS and compare_digest(signature(session), supplied)
-
-        def open_session(self):
-            if self.headers.get("Origin") != origin or self.headers.get("X-Quant-Engine") != "1":
-                return self.fail(403, "Open the private Quant Engine shortcut.")
-            if self.headers.get_all("Content-Length", []) != [str(len(key))] or "Transfer-Encoding" in self.headers:
-                return self.fail(401, "Open the private Quant Engine shortcut.")
-            if not compare_digest(self.rfile.read(len(key)), key):
-                return self.fail(401, "Open the private Quant Engine shortcut.")
-            session = f"{int(time()) + _SESSION_SECONDS}.{token_hex(16)}"
-            token = f"{session}.{signature(session)}"
-            cookie = f"{_SESSION}={token}; Path=/; Max-Age={_SESSION_SECONDS}; Secure; HttpOnly; SameSite=Strict"
-            self.send_body(200, b"{}", "application/json", cookie=cookie)
+            scheme, _, credentials = headers[0].partition(" ")
+            return scheme.lower() == "basic" and compare_digest(
+                credentials.strip(" \t").encode("latin-1"), expected_credentials,
+            )
 
         def request_body(self, remaining):
             while remaining:
@@ -134,26 +81,28 @@ def remote_handler(origin, access_key, upstream_port):
                 yield chunk
 
         def forward(self):
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) != 1 or not re.fullmatch(r"[a-zA-Z0-9.-]+(?::443)?", hosts[0]):
+                return self.fail(403, "Open the Quant Engine HTTPS tunnel URL.")
+            origin = "https://" + hosts[0].lower().removesuffix(":443")
             target = urlsplit(self.path)
-            if (self.headers.get("Host", "").lower() not in (host, host + ":443")
+            if ((fixed_origin is not None and origin != fixed_origin)
                     or target.scheme or target.netloc or not target.path.startswith("/")):
-                return self.fail(403, "Open the configured Quant Engine tunnel URL.")
-            if self.command == "POST" and self.path == "/_access":
-                return self.open_session()
-            if self.command == "GET" and self.path == "/open":
-                return self.send_body(200, _ACCESS_PAGE, "text/html; charset=utf-8")
-            if self.command == "GET" and self.path == "/_access.js":
-                return self.send_body(200, _ACCESS_SCRIPT, "text/javascript; charset=utf-8")
-            if not self.has_session():
-                if self.command == "GET" and self.path == "/":
-                    return self.send_body(200, _ACCESS_PAGE, "text/html; charset=utf-8")
-                return self.fail(401, "Open the private Quant Engine shortcut.")
+                return self.fail(403, "Open the Quant Engine HTTPS tunnel URL.")
+            if not self.is_authenticated():
+                return self.send_body(
+                    401, b'{"error": "Sign in to Quant Engine."}', "application/json",
+                    headers=(("WWW-Authenticate", _BASIC_AUTH_CHALLENGE),),
+                )
+            if self.command == "GET" and target.path == "/open":
+                # An explicit empty fragment prevents the browser from carrying the old fragment over.
+                return self.send_body(302, b"", "text/plain", headers=(("Location", "/#"),))
 
             headers = {name: self.headers[name] for name in _REQUEST_HEADERS if name in self.headers}
             body = None
             if self.command == "POST":
-                source = self.headers.get("Origin")
-                if headers.get("X-Quant-Engine") != "1" or source not in (None, origin):
+                origins = self.headers.get_all("Origin", [])
+                if headers.get("X-Quant-Engine") != "1" or origins not in ([], [origin]):
                     return self.fail(403, "Submit this request from the Quant Engine dashboard.")
                 lengths = self.headers.get_all("Content-Length", [])
                 if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
@@ -162,7 +111,7 @@ def remote_handler(origin, access_key, upstream_port):
                 if length > MAX_ARCHIVE_BYTES:
                     return self.fail(413, "The request exceeds the upload limit.")
                 headers["Content-Length"] = str(length)
-                if source:
+                if origins:
                     headers["Origin"] = upstream_origin
                 body = self.request_body(length)
 
@@ -197,22 +146,26 @@ def remote_handler(origin, access_key, upstream_port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--origin", required=True, help="HTTPS tunnel origin")
-    parser.add_argument("--access-key-file", required=True, type=Path)
-    parser.add_argument("--shortcut", type=Path, help="Write a private Windows Internet shortcut")
+    parser.add_argument("--origin", help="Restrict access to one HTTPS tunnel origin")
+    parser.add_argument("--username", required=True, help="HTTP Basic Auth username")
+    parser.add_argument("--password-file", required=True, type=Path, help="File containing the HTTP Basic Auth password")
+    parser.add_argument("--shortcut", type=Path, help="Write a Windows Internet shortcut to the tunnel")
     parser.add_argument("--port", default=8877, type=int)
     parser.add_argument("--upstream-port", default=8765, type=int)
     args = parser.parse_args()
+    if args.shortcut and args.origin is None:
+        parser.error("--shortcut requires --origin to build a complete URL.")
     try:
-        origin = _public_origin(args.origin)
-        access_key = args.access_key_file.read_text(encoding="utf-8").strip()
-        handler = remote_handler(origin, access_key, args.upstream_port)
+        origin = _public_origin(args.origin) if args.origin is not None else None
+        password = args.password_file.read_text(encoding="utf-8-sig").rstrip("\r\n")
+        handler = remote_handler(origin, args.username, password, args.upstream_port)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
         if args.shortcut:
-            args.shortcut.write_text(f"[InternetShortcut]\nURL={origin}/open#access={access_key}\n", encoding="ascii")
-        print(f"Quant Engine remote access | {origin}", flush=True)
+            args.shortcut.write_text(f"[InternetShortcut]\nURL={origin}/\n", encoding="ascii")
+        endpoint = origin or f"http://127.0.0.1:{server.server_port}"
+        print(f"Quant Engine remote access | {endpoint}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

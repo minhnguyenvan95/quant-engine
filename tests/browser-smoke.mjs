@@ -107,6 +107,8 @@ try {
   await until(() => evaluate("document.querySelectorAll('.portfolio-account-row').length === 2"));
   const secondRow = `.portfolio-account-row[data-account-id="${second.id}"]`;
   assert.match(await evaluate(`document.querySelector(${JSON.stringify(secondRow)}).textContent`), /1,500\.00 USD/);
+  assert.match(await evaluate("document.querySelector('.portfolio-card-stats').textContent"), /Full History Max Drawdown · -7\.87%/);
+  assert.match(await evaluate(`document.querySelector(${JSON.stringify(secondRow)}).textContent`), /Est\. Max Drawdown · -118\.12 USD/);
   const secondSwitch = `${secondRow} [role="switch"]`;
   await evaluate(`document.querySelector(${JSON.stringify(secondSwitch)}).click()`);
   await until(() => evaluate(`document.querySelector(${JSON.stringify(secondSwitch)}).getAttribute('aria-checked') === 'false'`));
@@ -151,6 +153,17 @@ try {
   await evaluate(`Array.from(document.querySelectorAll('.portfolio-zoom-toolbar button'))
     .find((control) => control.textContent === 'Fit to Width').click()`);
   assert.equal(await evaluate("document.querySelector('.portfolio-zoom-value').textContent"), "100%");
+  const secondEditor = `.portfolio-allocation-editor[data-account-id="${second.id}"]`;
+  assert.match(await evaluate(`(() => {
+    const editor = document.querySelector(${JSON.stringify(secondEditor)});
+    const amount = editor.querySelector('input[type=number]');
+    amount.value = '3000';
+    amount.dispatchEvent(new Event('input', { bubbles: true }));
+    return editor.querySelector('output').textContent;
+  })()`), /Estimated Max Drawdown \(Full History\) · -236\.25 USD/);
+  await evaluate(`document.querySelector(${JSON.stringify(secondEditor)}).querySelector('form').requestSubmit()`);
+  await until(() => evaluate(`document.querySelector(${JSON.stringify(secondEditor)}).textContent.includes('Allocation saved.')`));
+  assert.match(await evaluate(`document.querySelector(${JSON.stringify(secondRow)}).textContent`), /Est\. Max Drawdown · -236\.25 USD/);
   await evaluate(`{
     document.querySelector('#portfolio-detail .panel-heading button').click();
     const confirm = window.confirm;
@@ -177,6 +190,13 @@ try {
   await evaluate("document.querySelector('[data-page=replay]').click()");
   assert.equal(await evaluate("document.querySelector('.account-select').hidden"), true);
   assert.equal(await evaluate("document.querySelector('#replay-source').value"), "archive");
+  assert.equal(await evaluate("document.querySelector('#replay-portfolio').value"), "");
+  const registered = await fetch(address + "/api/portfolios", { method: "POST", headers: { "X-Quant-Engine": "1" },
+    body: await readFile(new URL("../trading_portfolio.py", import.meta.url)) });
+  assert.equal(registered.status, 201);
+  await evaluate("document.querySelector('[data-page=replay]').click()");
+  const selectedRevision = await until(() => evaluate("document.querySelector('#replay-portfolio').value"));
+  assert.match(selectedRevision, /^[a-f0-9]{64}$/);
   assert.equal(await evaluate(`(() => {
     const run = document.querySelector('#replay-form button');
     run.click();
@@ -214,6 +234,7 @@ try {
     form.requestSubmit(form.querySelector('button'));
   }`);
   const replayRequest = await until(() => evaluate("window.replayRequest"));
+  assert.equal(replayRequest.portfolio_sha256, selectedRevision);
   assert.equal(replayRequest.start_utc, "2026-12-01T15:26:00.000Z");
   assert.equal(replayRequest.end_utc, "2026-12-17T15:26:00.000Z");
   await until(() => evaluate("document.querySelector('#replay-detail').textContent.includes('Candles from Local Cache')"));

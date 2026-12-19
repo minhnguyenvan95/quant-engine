@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -51,6 +52,7 @@ class PortfolioRegistry:
                 [sys.executable, "-m", "quant_engine.artifact_worker"],
                 input=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, check=True,
                 cwd=BUNDLED_PATH.parent,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             metadata = json.loads(result.stdout)
         except (subprocess.SubprocessError, OSError, ValueError) as exc:

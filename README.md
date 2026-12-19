@@ -22,19 +22,32 @@ python -m pip install -r requirements.txt
 python -m quant_engine
 ```
 
-Open [Quant Engine](http://127.0.0.1:8765) and select an MT5 profile. A configuration supports one running instance. Use `--database PATH` for a separate ledger and `--config PATH` for another configuration directory. A new configuration defaults to simulation.
+Open [Quant Engine](http://127.0.0.1:8765) and select an MT5 profile. Each configuration supports one web server and one MT5 worker. Use `--database PATH` for a separate ledger and `--config PATH` for another configuration directory. A new configuration defaults to simulation.
+
+In live mode the web server uses a separate MT5 worker for account snapshots, automated execution, and risk protection. The default launch starts the worker in the background if needed. The worker keeps running when the web server stops. Both processes must use the same configuration directory and database.
+
+For supervised operation on Windows, run the worker under the Windows account that owns the signed-in MT5 terminals. Configure a Task Scheduler trigger at that user's logon, restart on failure, and a single instance with no execution time limit. Set the working directory to the repository and pass the same absolute database and configuration paths to both processes. [Windows Task Scheduler settings](https://learn.microsoft.com/powershell/module/scheduledtasks/new-scheduledtasksettingsset)
+
+```powershell
+python -m quant_engine --mt5-worker --database .\quant-engine.sqlite3 --config .\config
+python -m quant_engine --external-monitor --database .\quant-engine.sqlite3 --config .\config
+```
+
+The first command is the task action. The second starts the web server and reads the worker's latest snapshot. Verify that both account heartbeats are current after signing in to Windows and confirm the expected live status in **Portfolios**.
 
 ## Remote access
 
-Point an HTTPS tunnel at `http://127.0.0.1:8877` and run the gateway with a private access key. The gateway forwards requests to the existing Quant Engine process on port 8765.
+Point an HTTPS tunnel at `http://127.0.0.1:8877` and run the gateway with HTTP Basic Auth. The gateway forwards authenticated requests to the existing Quant Engine process on port 8765.
 
 ```powershell
 New-Item -ItemType Directory -Force .runtime | Out-Null
-python -c "from pathlib import Path; from secrets import token_urlsafe; Path('.runtime/remote-access-key.txt').write_text(token_urlsafe(32), encoding='ascii')"
-python -m quant_engine.remote --origin https://your-tunnel.example --access-key-file .runtime/remote-access-key.txt --shortcut .runtime/Quant-Engine-Remote.url
+if (!(Test-Path -LiteralPath .runtime/remote-password.txt)) {
+    python -c "from getpass import getpass; from pathlib import Path; Path('.runtime/remote-password.txt').write_text(getpass('Remote password: '), encoding='utf-8')"
+}
+python -m quant_engine.remote --username minhnv02 --password-file .runtime/remote-password.txt
 ```
 
-Open the generated `Quant-Engine-Remote.url` shortcut. The browser opens a seven-day session without prompting for a username or password. Keep the shortcut private. Generate a new key and restart the gateway if you need to revoke access from an existing shortcut or browser session.
+Open the HTTPS tunnel URL and enter the configured username and password in the browser prompt. The `/open` path also takes you to the dashboard after sign-in. To restrict the gateway to one tunnel hostname, pass `--origin https://your-tunnel.example`. With a fixed origin, `--shortcut .runtime/Quant-Engine-Remote.url` writes a Windows shortcut to the dashboard. Restart the gateway after changing the password file.
 
 ## Connect a real MT5 account
 
@@ -48,7 +61,7 @@ Quant Engine rechecks the terminal and account, checks the requested order with 
 ## Portfolio deployment and verification
 
 - Open **Portfolios** to import a strategy export, inspect its composition, and configure capital per account. Both On and Off allocations reserve capital. Their total must remain below the verified MT5 balance. MT5 monitoring, the operator's allocation setting, and portfolio execution each have their own status.
-- **Historical Replay** defaults to the local file `data/US100.cash_M1_202101212200_202612112349.csv`. Keep the file in the repository's `data/` directory to replay the bundled strategy. You can also upload an MT5 M1 export or select broker history. **Research Results** shows the backtest evidence supplied by the export. Projected profit on a card uses the validation return and the configured allocation.
+- **Historical Replay** runs the selected compatible portfolio revision and shows its revision in the result. If exactly one compatible revision is enabled across the applicable MT5 accounts, the form selects it by default. Choose the local `data/US100.cash_M1_202101212200_202612112349.csv` file, an uploaded MT5 M1 export, or broker history. **Research Results** shows the backtest evidence supplied by the export. Projected profit on a card uses the validation return and the configured allocation.
 - **MT5 Terminal History** requests missing M1 candles in UTC calendar-month slices and saves completed downloads in `replay-m1.sqlite3` in the configuration directory. A retry reuses downloaded history for the same profile and symbol. The terminal still needs to provide uncached history within its **Max. bars in chart** setting.
 - Account equity charts use observations collected while the service is running. The connected observation database is separate from the simulation ledger. **Risk Management** tracks daily loss using the opening balance at the Prague reset and separates realized from floating P&L.
 - In simulation, each allocated portfolio has its own NAV and P&L. If aggregate NAV exceeds capacity, effective budgets are reduced proportionally and deferred capital is shown. The simulator keeps a daily lock through the next valid reset.
@@ -60,7 +73,7 @@ Quant Engine rechecks the terminal and account, checks the requested order with 
 
 The **MT5 Usage** page measures calls made by this engine. It shows per-account `order_send` attempts against the FTMO CFD daily request reference, with separate counts for reads, connection calls, validation, and observed return codes. Daily totals use the displayed workspace time zone. The rolling 24-hour view uses UTC minute buckets. The broker's counter, orders sent outside this engine, and activity before recording started are outside this measurement. The meter never throttles or blocks trading.
 
-**Overview** and **Trade History** use the latest displayed account snapshot for up to 120 seconds. When that copy expires, the display waits for a newer snapshot. The background monitor cadence and the freshness checks used for allocations, risk, and order submission are separate.
+**Overview** and **Trade History** use the latest displayed account snapshot for up to 120 seconds. When that copy expires, the display waits for a newer snapshot. The background MT5 monitor schedules account checks every 30 seconds at seconds 05 and 35 of each minute. Account data must still meet the freshness checks for allocations, risk, and order submission.
 
 ## Verification
 

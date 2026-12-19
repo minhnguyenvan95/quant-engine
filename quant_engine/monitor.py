@@ -2,20 +2,79 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import json
 import logging
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, time
 
 from .mt5_adapter import MT5Unavailable
 from .mt5_worker import MT5Busy
 
 
 LOG = logging.getLogger(__name__)
+_MONITOR_INTERVAL_SECONDS = 30.0
+_M1_POLL_OFFSET_SECONDS = 5.0
+_HEARTBEAT_MAX_AGE_SECONDS = 45
+
+
+class MonitorSnapshots:
+    """Publish process-independent dashboard snapshots with an expiring heartbeat."""
+
+    def __init__(self, storage, *, persistent=False):
+        self.storage = storage
+        self.persistent = persistent
+
+    def clear(self, profile_id=None):
+        with self.storage.connect(write=True) as db:
+            if profile_id is None:
+                db.execute("DELETE FROM mt5_monitor_snapshots")
+            else:
+                db.execute("DELETE FROM mt5_monitor_snapshots WHERE profile_id=?", (profile_id,))
+
+    def record(self, profile, status, *, settings_revision=None, snapshot=None):
+        stamp = datetime.now(timezone.utc).isoformat()
+        payload = json.dumps(snapshot) if snapshot is not None else None
+        with self.storage.connect(write=True) as db:
+            db.execute("""INSERT INTO mt5_monitor_snapshots VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (profile_id) DO UPDATE SET
+                    profile_revision=excluded.profile_revision, checked_at=excluded.checked_at, status=excluded.status,
+                    settings_revision=CASE WHEN excluded.snapshot IS NULL AND excluded.profile_revision=profile_revision
+                        THEN settings_revision ELSE excluded.settings_revision END,
+                    snapshot=CASE WHEN excluded.snapshot IS NULL AND excluded.profile_revision=profile_revision
+                        THEN snapshot ELSE excluded.snapshot END""",
+                (profile["id"], profile["revision"], settings_revision, stamp, status, payload))
+
+    def _record(self, profile):
+        with self.storage.connect() as db:
+            return db.execute("SELECT * FROM mt5_monitor_snapshots WHERE profile_id=? AND profile_revision=?",
+                              (profile["id"], profile["revision"])).fetchone()
+
+    def heartbeat(self, profile):
+        if not profile["connection_configured"]:
+            return {"status": "not_configured", "checked_at": None}
+        row = self._record(profile)
+        if row is None:
+            return {"status": "starting", "checked_at": None}
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(row["checked_at"])).total_seconds()
+        status = row["status"] if 0 <= age <= _HEARTBEAT_MAX_AGE_SECONDS else "stale"
+        result = {"status": status, "checked_at": row["checked_at"]}
+        if status == "ok" and row["snapshot"]:
+            snapshot = json.loads(row["snapshot"])
+            result.update(execution_blockers=snapshot["execution_readiness"]["blockers"],
+                          portfolio_runtime=snapshot["portfolio_runtime"])
+        return result
+
+    def snapshot(self, profile, settings_revision):
+        row = self._record(profile)
+        if row and row["snapshot"] and row["settings_revision"] == settings_revision:
+            return json.loads(row["snapshot"])
+        return None
 
 
 class ConnectedMonitor:
-    def __init__(self, application, *, interval=15.0, workers=4, persistent=False):
+    def __init__(self, application, *, interval=_MONITOR_INTERVAL_SECONDS, workers=4, persistent=False, snapshots=None):
         self.application = application
+        self.snapshots = snapshots
         self.interval = interval
         self.workers = workers
         self.persistent = persistent
@@ -38,9 +97,12 @@ class ConnectedMonitor:
         pending = {}
         with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="mt5-observe") as pool:
             try:
-                while not self.stopped.is_set():
+                while True:
+                    # Start on :05 and :35 to calculate and read the M1 signal within the same minute.
+                    delay = self.interval - (time() - _M1_POLL_OFFSET_SECONDS) % self.interval
+                    if self.stopped.wait(delay):
+                        break
                     self._schedule(pool, pending)
-                    self.stopped.wait(self.interval)
             finally:
                 for _, observer in self._observers.values():
                     pool.submit(observer.close)
@@ -55,7 +117,7 @@ class ConnectedMonitor:
         if not checked or checked[0] != profile["revision"]:
             return {"status": "starting", "checked_at": None}
         _, ended, stamp, status, blockers, runtime = checked
-        if monotonic() - ended > max(45, self.interval * 3):
+        if monotonic() - ended > _HEARTBEAT_MAX_AGE_SECONDS:
             status = "stale"
         result = {"status": status, "checked_at": stamp, "execution_blockers": blockers if status == "ok" else []}
         if status == "ok" and runtime is not None:
@@ -83,6 +145,8 @@ class ConnectedMonitor:
             stamp = datetime.now(timezone.utc).isoformat()
             with self._check_lock:
                 self._checks[profile["id"]] = (profile["revision"], monotonic(), stamp, status, blockers, runtime)
+            if self.snapshots is not None and status != "ok":
+                self.snapshots.record(profile, status)
 
     def _schedule(self, pool, pending):
         for profile_id, future in list(pending.items()):

@@ -125,6 +125,7 @@ def _run_worker(payload, timeout, *, usage=None, scope=""):
             [sys.executable, "-m", "quant_engine.mt5_worker"],
             input=json.dumps(payload).encode(), capture_output=True, timeout=timeout,
             cwd=Path(__file__).resolve().parent.parent,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         trace = result.stderr
         if result.returncode == _BUSY_EXIT_CODE:
