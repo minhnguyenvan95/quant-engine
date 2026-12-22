@@ -58,6 +58,7 @@ STATIC = Path(__file__).with_name("static")
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css")}
 REPLAY_ARCHIVE = STATIC.parent.parent / "data" / "US100.cash_M1_202101212200_202612112349.csv"
+REPLAY_ARCHIVE_TIMEZONE = "Europe/Helsinki"
 DISPLAY_SNAPSHOT_MAX_AGE = 120
 DASHBOARD_SNAPSHOT_MAX_AGE = 45
 LOG = logging.getLogger(__name__)
@@ -97,11 +98,12 @@ class WebApplication:
     def simulation_enabled(self):
         return self.configuration.global_settings()["mode"] == "simulation"
 
-    def replay_strategy(self, sha256=None, *, profile_id=None):
+    def replay_strategy(self, sha256=None, *, profile_id=None, sample_data=False):
+        compatibility = "signal_compatible" if sample_data else "replay_compatible"
         if sha256 is None:
             profiles = [self.configuration.profile(profile_id)] if profile_id else self.configuration.profiles()
             allocated = {row["sha256"] for profile in profiles for row in profile["allocations"] if row["enabled"]}
-            candidates = allocated or {item["sha256"] for item in self.registry.list() if item["signal_compatible"]}
+            candidates = allocated or {item["sha256"] for item in self.registry.list() if item[compatibility]}
             if not allocated and BUNDLED_SHA256 in candidates:
                 candidates = {BUNDLED_SHA256}
             if len(candidates) != 1:
@@ -110,28 +112,47 @@ class WebApplication:
         if not isinstance(sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", sha256):
             raise TradeBlocked("Select a valid portfolio revision to replay.")
         item = self.registry.get(sha256)
-        if not item["signal_compatible"]:
-            raise TradeBlocked("This portfolio revision has no compatible frozen replay.")
-        return {"portfolio_id": item["portfolio_id"], "sha256": sha256}, self.registry.signal_adapter(sha256)
+        if not item["replay_compatible"]:
+            raise TradeBlocked("This portfolio revision has no compatible replay.")
+        if not item[compatibility]:
+            raise TradeBlocked("Choose a historical data source for this portfolio revision.")
+        portfolio = {"portfolio_id": item["portfolio_id"], "sha256": sha256}
+        if item["metadata"]["FROZEN_PLAN"].get("live_supported") is False:
+            portfolio["research_only"] = True
+        return portfolio, self.registry.replay_adapter(sha256)
 
-    def replay_archive(self, initial_equity, portfolio, strategy):
+    def replay_archive(self, initial_equity, portfolio, strategy, *, path=None, source_timezone=REPLAY_ARCHIVE_TIMEZONE):
         # Serialize archive runs and retain only the last chart and summary.
+        path = REPLAY_ARCHIVE if path is None else path
         with self._replay_lock:
-            revision = REPLAY_ARCHIVE.stat()
-            key = (REPLAY_ARCHIVE, revision.st_size, revision.st_mtime_ns, initial_equity, portfolio["sha256"])
+            revision = path.stat()
+            key = (path, revision.st_size, revision.st_mtime_ns, source_timezone, initial_equity, portfolio["sha256"])
             if self._last_archive_replay and self._last_archive_replay[0] == key:
                 return self._last_archive_replay[1]
-            zone = strategy.account_config["source_timezone"]
-            bars = alpha.load_mt5(REPLAY_ARCHIVE, source_timezone=zone)
+            bars = alpha.load_mt5(path, source_timezone=source_timezone)
             result = replay_response(bars, initial_equity, portfolio, strategy)
             result["archive"] = {
-                "filename": REPLAY_ARCHIVE.name,
-                "source_timezone": zone,
+                "filename": path.name,
+                "source_timezone": source_timezone,
                 "start_utc": bars.index[0].isoformat(),
                 "end_utc": bars.index[-1].isoformat(),
             }
             self._last_archive_replay = (key, result)
             return result
+
+    def replay_saved_archive(self, initial_equity, profile_id, sha256):
+        profile = self.configuration.profile(profile_id)
+        saved = profile["mappings"].get("US100", {})
+        path, digest = self.saved_archive(saved)
+        portfolio, strategy = self.replay_strategy(sha256, profile_id=profile_id)
+        try:
+            if archive_digest(path) != digest:
+                raise TradeBlocked("The saved M1 archive has changed. Choose another data source.")
+            zone = self.registry.archive_source_timezone(saved.get("portfolio_sha"))
+            result = self.replay_archive(initial_equity, portfolio, strategy, path=path, source_timezone=zone)
+        except FileNotFoundError as exc:
+            raise TradeBlocked("The saved M1 archive is missing. Choose another data source.") from exc
+        return {**result, "archive": {**result["archive"], "profile_name": profile["name"]}}
 
     def global_risk(self):
         settings = self.configuration.global_settings()
@@ -586,6 +607,13 @@ class WebApplication:
             account = self._dashboard(profile_id)["account"]
             return update_connected_allocation(self.configuration, self.registry, profile_id, body, account=account)
 
+    def saved_archive(self, mapping):
+        digest = mapping.get("archive_digest")
+        if (mapping.get("feed_verified") is not True or not isinstance(digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise TradeBlocked("Verify an M1 archive for this account before reusing it.")
+        return self.feed_directory / (digest + ".tsv"), digest
+
     def attach_live_feed(self, profile_id, revision, portfolio, reference=None, path=None):
         profile = self.configuration.get_approved_profile(profile_id)
         if type(revision) is not int or profile["revision"] != revision:
@@ -594,20 +622,18 @@ class WebApplication:
             raise TradeBlocked("The current live US100 adapter supports USD hedging accounts.")
         if not isinstance(portfolio, str) or not re.fullmatch(r"[a-f0-9]{64}", portfolio):
             raise TradeBlocked("Choose a portfolio revision for the M1 archive.")
+        item = self.registry.get(portfolio)
+        if item["metadata"]["FROZEN_PLAN"].get("live_supported") is False:
+            raise TradeBlocked("This research-only export is available through Historical Replay.")
+        if not item["signal_compatible"] or (item["metadata"].get("VERIFICATION") or {}).get("passed") is not True:
+            raise TradeBlocked("This export needs a compatible and verified frozen signal graph.")
         existing_digest = None
         if path is None:
             saved = profile["mappings"].get("US100", {})
-            existing_digest = saved.get("archive_digest")
-            if (saved.get("feed_verified") is not True or not isinstance(existing_digest, str)
-                    or not re.fullmatch(r"[a-f0-9]{64}", existing_digest)):
-                raise TradeBlocked("Verify an M1 archive for this account before reusing it.")
-            path = self.feed_directory / (existing_digest + ".tsv")
+            path, existing_digest = self.saved_archive(saved)
             reference = saved.get("evidence_reference")
         if not isinstance(reference, str) or not reference.strip() or len(reference) > 250:
             raise TradeBlocked("Provide a portfolio and the reference for its complete M1 archive.")
-        item = self.registry.get(portfolio)
-        if not item["signal_compatible"] or (item["metadata"].get("VERIFICATION") or {}).get("passed") is not True:
-            raise TradeBlocked("This export needs a compatible and verified frozen signal graph.")
         try:
             digest = archive_digest(path)
         except OSError as exc:
@@ -899,12 +925,18 @@ def handler_for(app):
                             "error": f"Local history is missing. Place {REPLAY_ARCHIVE.name} in the data folder "
                                      "or select another data source.",
                         })
+                if path == "/api/replay/saved-archive":
+                    body = self.json_body()
+                    return self.respond(200, app.replay_saved_archive(
+                        replay_equity(body["initial_equity"]), body["profile_id"], body.get("portfolio_sha256"),
+                    ))
                 if path == "/api/replay/demo":
                     if not app.simulation_enabled():
                         return self.respond(403, {"error": "Select local history, MT5 history, or an export file."})
                     body = self.json_body()
                     amount = replay_equity(body["initial_equity"])
-                    return self.respond(200, replay_response(demo_bars(), amount, *app.replay_strategy(body.get("portfolio_sha256"))))
+                    portfolio, strategy = app.replay_strategy(body.get("portfolio_sha256"), sample_data=True)
+                    return self.respond(200, replay_response(demo_bars(), amount, portfolio, strategy))
                 if path == "/api/replay/mt5":
                     amount = replay_equity(self.headers.get("X-Initial-Equity", "100000"))
                     portfolio, strategy = app.replay_strategy(self.headers.get("X-Portfolio-Revision"))

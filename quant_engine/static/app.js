@@ -996,6 +996,21 @@ function ftmoAccountForm(account, onSave) {
 function portfolioExecutionChecks(account, portfolio, onAccountSaved) {
   const panel = element("details", undefined, "funding-preview");
   panel.append(element("summary", "Live Execution Status"));
+  if (portfolio.metadata?.FROZEN_PLAN?.live_supported === false) {
+    panel.append(element("p", portfolio.replay_compatible
+      ? "This revision is for research. Use Historical Replay to run its backtest."
+      : "This revision is for research and uses its standalone backtest.", "muted"));
+    if (portfolio.replay_compatible && hasSavedArchive(account)) {
+      panel.append(button("Replay Saved Archive", () => {
+        closePortfolioDialog();
+        state.replayPortfolio = portfolio.sha256;
+        byId("replay-source").value = "saved-archive";
+        showPage("replay");
+        configureReplay("saved-archive", account.id);
+      }));
+    }
+    return panel;
+  }
   const blockers = element("ul");
   if (!(portfolio.signal_compatible ?? portfolio.executable)) {
     blockers.append(element("li", "The export is not compatible with the installed frozen signal adapter."));
@@ -1033,6 +1048,11 @@ function portfolioExecutionChecks(account, portfolio, onAccountSaved) {
   return panel;
 }
 
+function hasSavedArchive(account) {
+  const mapping = account.mappings?.US100;
+  return mapping?.feed_verified === true && !!mapping.archive_digest;
+}
+
 function liveArchiveForm(account, portfolio, onAccountSaved) {
   const section = element("details", undefined, "funding-preview");
   section.append(element("summary", "Verify M1 Archive"));
@@ -1057,7 +1077,7 @@ function liveArchiveForm(account, portfolio, onAccountSaved) {
   form.append(submit);
   const reuse = element("button", "Verify and Reuse Saved Archive", "secondary");
   reuse.type = "button";
-  reuse.hidden = !(mapping?.feed_verified && mapping.archive_digest);
+  reuse.hidden = !hasSavedArchive(account);
   const start = portfolio.metadata?.RESEARCH_ENVIRONMENT?.boundaries_utc?.data_start;
   const note = element("p", portfolioFeed?.feed_verified ? "A verified M1 archive is attached to this revision." :
     start ? `Archive start ${gmt7(start)} ${DISPLAY_ZONE}` : "Use the full history specified by this portfolio.", "muted");
@@ -1612,7 +1632,7 @@ function replayResult() {
       ["Portfolio Revision", strategy_portfolio.sha256.slice(0, 12)],
     ] : []),
     ...(archive ? [
-      ["Data File", archive.filename],
+      archive.profile_name ? ["Saved MT5 Archive", archive.profile_name] : ["Data File", archive.filename],
       ["Data Range (GMT+7)", `${gmt7(archive.start_utc)} – ${gmt7(archive.end_utc)}`],
       ["Data Time Zone", archive.source_timezone],
     ] : []),
@@ -2055,6 +2075,7 @@ bindForm("replay-form", async (data) => {
   const replaySettings = { initial_equity: data.initial_equity, portfolio_sha256: data.portfolio_sha256 };
   progress.textContent = {
     archive: "Running replay on the local US100.cash M1 history…",
+    "saved-archive": "Running replay on the saved MT5 M1 archive…",
     profile: "Loading M1 history from disk and requesting missing months from MT5…",
   }[data.source] ?? "Running replay…";
   progress.hidden = false;
@@ -2062,12 +2083,16 @@ bindForm("replay-form", async (data) => {
     let replay;
     if (data.source === "archive") {
       replay = await api("/api/replay/archive", { data: replaySettings });
+    } else if (data.source === "saved-archive") {
+      if (!data.profile_id) throw new Error("Select an MT5 profile with a saved M1 archive.");
+      replay = await api("/api/replay/saved-archive", { data: { ...replaySettings, profile_id: data.profile_id } });
     } else if (data.source === "upload") {
       if (!data.data.size) throw new Error("Select an M1 data file.");
+      const timezone = data.timezone.trim();
       replay = await api("/api/replay/mt5", {
         file: data.data,
-        headers: { "X-Initial-Equity": data.initial_equity, "X-Source-Timezone": data.timezone,
-          "X-Portfolio-Revision": data.portfolio_sha256 },
+        headers: { "X-Initial-Equity": data.initial_equity, "X-Portfolio-Revision": data.portfolio_sha256,
+          ...(timezone ? { "X-Source-Timezone": timezone } : {}) },
       });
     } else if (data.source === "profile") {
       if (!data.profile_id || !data.start_local || !data.end_local || !data.symbol) {
@@ -2094,18 +2119,22 @@ function configureReplay(source, profileId) {
   byId("replay-source").value = source;
   byId("replay-upload").hidden = source !== "upload";
   byId("replay-form").elements.timezone.disabled = source !== "upload";
-  byId("replay-profile").hidden = source !== "profile";
-  if (source === "profile") {
+  const usesProfile = source === "profile" || source === "saved-archive";
+  byId("replay-profile").hidden = !usesProfile;
+  byId("replay-profile-range").hidden = source !== "profile";
+  if (usesProfile) {
     const select = byId("replay-profile-select");
     const current = profileId ?? select.value;
-    select.replaceChildren(...state.profiles.map((item) => new Option(item.name, item.id)));
-    if (state.profiles.some((item) => item.id === current)) select.value = current;
+    const accounts = source === "saved-archive" ? state.profiles.filter(hasSavedArchive) : state.profiles;
+    select.replaceChildren(...accounts.map((item) => new Option(item.name, item.id)));
+    if (accounts.some((item) => item.id === current)) select.value = current;
   }
-  const profiles = source === "profile"
+  const profiles = usesProfile
     ? state.profiles.filter((item) => item.id === byId("replay-profile-select").value) : state.profiles;
   const enabled = new Set(profiles.flatMap((item) => (item.allocations ?? [])
     .filter((allocation) => allocation.enabled).map((allocation) => allocation.sha256)));
-  const choices = state.portfolios.filter((item) => item.signal_compatible);
+  const choices = state.portfolios.filter((item) => (item.replay_compatible ?? item.signal_compatible) &&
+    (source !== "demo" || item.signal_compatible));
   const active = choices.filter((item) => enabled.has(item.sha256));
   const select = byId("replay-portfolio");
   select.replaceChildren(new Option(choices.length ? "Select a portfolio revision" : "Import a compatible portfolio first", ""), ...choices.map((item) =>
@@ -2113,6 +2142,15 @@ function configureReplay(source, profileId) {
   select.value = choices.some((item) => item.sha256 === state.replayPortfolio) ? state.replayPortfolio
     : (enabled.size === 1 && active.length === 1 ? active[0].sha256
       : enabled.size === 0 && choices.length === 1 ? choices[0].sha256 : "");
+  updateReplayFields(select.value);
+}
+
+function updateReplayFields(sha256) {
+  const portfolio = state.portfolios.find((item) => item.sha256 === sha256);
+  byId("replay-form").elements.timezone.placeholder = portfolio?.metadata?.ACCOUNT_CONFIG?.source_timezone ?? "";
+  const rules = byId("replay-rules");
+  rules.hidden = !portfolio?.signal_compatible;
+  rules.textContent = "Replay exits positions 30 minutes before the weekly market close and blocks entries until the next trading week. Portfolio export schedules include early-close exceptions.";
 }
 
 async function loadGlobalRisk() {
@@ -2124,10 +2162,11 @@ byId("replay-source").addEventListener("change", (event) => {
   configureReplay(event.currentTarget.value);
 });
 byId("replay-profile-select").addEventListener("change", (event) => {
-  configureReplay("profile", event.currentTarget.value);
+  configureReplay(byId("replay-source").value, event.currentTarget.value);
 });
 byId("replay-portfolio").addEventListener("change", (event) => {
   state.replayPortfolio = event.currentTarget.value;
+  updateReplayFields(state.replayPortfolio);
 });
 
 window.addEventListener("resize", () => {

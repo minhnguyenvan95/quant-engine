@@ -282,6 +282,7 @@
         <label>Data source
           <select id="replay-source" name="source">
             <option value="archive" selected>Local US100.cash M1 history (2021–2026)</option>
+            <option value="saved-archive">Saved MT5 M1 Archive</option>
             <option value="upload">MT5 M1 export file</option>
             <option value="profile">MT5 Terminal History</option>
             <option value="demo">Sample Data</option>
@@ -289,19 +290,17 @@
         </label>
         <div class="form-row" id="replay-upload" hidden>
           <label>M1 data<input name="data" type="file" accept=".tsv,.csv,.txt"></label>
-          <label>MT5 data time zone<input name="timezone" value="Europe/Helsinki" required disabled></label>
+          <label>MT5 data time zone<input name="timezone" disabled></label>
         </div>
         <div id="replay-profile" hidden>
-          <div class="form-row">
-            <label>MT5 profile<select name="profile_id" id="replay-profile-select"></select></label>
+          <label>MT5 profile<select name="profile_id" id="replay-profile-select"></select></label>
+          <div id="replay-profile-range" class="form-row">
             <label>Symbol<input name="symbol" value="US100.cash"></label>
-          </div>
-          <div class="form-row">
             <label>Start (GMT+7)<input name="start_local" type="datetime-local"></label>
             <label>End (GMT+7)<input name="end_local" type="datetime-local"></label>
           </div>
         </div>
-        <p class="muted">Replay exits positions 30 minutes before the weekly market close and blocks entries until the next trading week. Portfolio export schedules include early-close exceptions.</p>
+        <p id="replay-rules" class="muted"></p>
         <button>Run Replay</button>
         <p id="replay-progress" class="muted" role="status" hidden></p>
       </form>

@@ -6,15 +6,27 @@ import os
 import subprocess
 import sys
 from contextlib import nullcontext
+from importlib import import_module
+from pathlib import Path
 
 from .artifacts import BUNDLED_PATH, BUNDLED_SHA256, MAX_SOURCE_BYTES, PortfolioArtifact, read_artifact
 from .frozen_signals import load_frozen_signals, supports_frozen_signals
+from .simulator import InstalledReplay
 from .storage import Storage
+
+
+REPLAY_PORTFOLIOS = Path(__file__).with_name("replay_portfolios")
 
 
 class PortfolioRegistry:
     def __init__(self, storage: Storage):
         self.storage = storage
+        # Only deployed replay modules can run Python. Uploads stay in the artifact store.
+        self._installed_replays = {
+            hashlib.sha256(path.read_bytes()).hexdigest(): path.stem
+            for path in REPLAY_PORTFOLIOS.glob("*.py")
+            if path.is_file() and path.stem.isidentifier() and not path.stem.startswith("_")
+        }
         source = BUNDLED_PATH.read_bytes()
         if hashlib.sha256(source).hexdigest() != BUNDLED_SHA256:
             raise RuntimeError("Bundled frozen strategy failed its integrity check")
@@ -59,15 +71,16 @@ class PortfolioRegistry:
             raise ValueError("Portfolio metadata could not be validated") from exc
         return PortfolioArtifact(metadata["FROZEN_PLAN"]["id"], hashlib.sha256(source).hexdigest(), metadata)
 
-    @staticmethod
-    def _record(row) -> dict:
+    def _record(self, row) -> dict:
+        signal_compatible = supports_frozen_signals(row["source"])
         return {
             "sha256": row["sha256"],
             "portfolio_id": row["portfolio_id"],
             "metadata": json.loads(row["metadata"]),
             "imported_at": row["imported_at"],
             "executable": row["sha256"] == BUNDLED_SHA256,
-            "signal_compatible": supports_frozen_signals(row["source"]),
+            "signal_compatible": signal_compatible,
+            "replay_compatible": signal_compatible or row["sha256"] in self._installed_replays,
         }
 
     def get(self, sha256: str) -> dict:
@@ -88,12 +101,31 @@ class PortfolioRegistry:
             ).fetchall()
         return [self._record(row) for row in rows]
 
-    def signal_adapter(self, sha256: str):
+    def _active_source(self, sha256: str) -> bytes:
         with self.storage.connect() as connection:
             row = connection.execute("SELECT source FROM portfolios WHERE sha256=? AND deleted_at IS NULL", (sha256,)).fetchone()
         if row is None:
             raise KeyError("Unknown portfolio revision")
-        return load_frozen_signals(row["source"])
+        return row["source"]
+
+    def signal_adapter(self, sha256: str):
+        return load_frozen_signals(self._active_source(sha256))
+
+    def replay_adapter(self, sha256: str):
+        source = self._active_source(sha256)
+        module_name = self._installed_replays.get(sha256)
+        if module_name is None or supports_frozen_signals(source):
+            return load_frozen_signals(source)
+        module = import_module(f".replay_portfolios.{module_name}", __package__)
+        return InstalledReplay(module.ACCOUNT_CONFIG, module.replay)
+
+    def archive_source_timezone(self, sha256: str) -> str:
+        # A verified archive can outlive the imported revision that established its timestamps.
+        with self.storage.connect() as connection:
+            row = connection.execute("SELECT metadata FROM portfolios WHERE sha256=?", (sha256,)).fetchone()
+        if row is None:
+            raise KeyError("Unknown archive verification revision")
+        return json.loads(row["metadata"])["ACCOUNT_CONFIG"]["source_timezone"]
 
     def delete(self, sha256: str, *, connection=None) -> None:
         transaction = self.storage.connect(write=True) if connection is None else nullcontext(connection)

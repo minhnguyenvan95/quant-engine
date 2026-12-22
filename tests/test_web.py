@@ -16,10 +16,14 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import numpy as np
+import pandas as pd
+
 from quant_engine.artifacts import BUNDLED_PATH, BUNDLED_SHA256
 from quant_engine.demo import demo_bars
 from quant_engine.live_feed import archive_digest
 from quant_engine.manual_portfolio import ManualPortfolioSample
+from quant_engine.replay_portfolios import portfolio_v7
 from quant_engine.mt5_adapter import MT5Unavailable
 from quant_engine.mt5_execution import MAGIC
 from quant_engine.mt5_usage import account_key
@@ -682,6 +686,67 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("saved M1 archive has changed", error["error"])
                 self.assertEqual(config.profile(profile["id"])["revision"], updated["revision"])
+
+    def test_installed_portfolio_replays_saved_m1_without_live_verification(self):
+        app = self.application
+        source = Path(portfolio_v7.__file__).read_bytes()
+        revision = app.registry.register(source)
+        self.addCleanup(app.registry.delete, revision["sha256"])
+        self.assertTrue(revision["replay_compatible"])
+        self.assertFalse(revision["signal_compatible"])
+        other = app.registry.register(source + b"\nraise RuntimeError('uploaded module ran')\n")
+        self.addCleanup(app.registry.delete, other["sha256"])
+        self.assertFalse(other["replay_compatible"])
+
+        schedule = portfolio_v7.session_schedule("2025-01-02", "2025-02-12")
+        opens = np.r_[100 + np.arange(30) * 0.5, np.full(360, 115)]
+        parts = []
+        for day in schedule:
+            index = pd.date_range(f"{day} 09:30", periods=390, freq="min", tz="America/New_York")
+            parts.append(pd.DataFrame({"<OPEN>": opens, "<HIGH>": opens + 1, "<LOW>": opens - 1,
+                                       "<CLOSE>": opens + 0.5, "<TICKVOL>": 1, "<VOL>": 0, "<SPREAD>": 0}, index=index))
+        export = pd.concat(parts)
+        timestamps = export.index.tz_convert("Europe/Helsinki")
+        export.insert(0, "<TIME>", timestamps.strftime("%H:%M:%S"))
+        export.insert(0, "<DATE>", timestamps.strftime("%Y.%m.%d"))
+        with TemporaryDirectory() as directory, patch.object(app, "feed_directory", Path(directory)):
+            path = Path(directory) / "m1.tsv"
+            export.to_csv(path, sep="\t", index=False)
+            digest = archive_digest(path)
+            path = path.rename(path.with_name(digest + ".tsv"))
+            config = app.configuration
+            profile = config.write_profile({
+                "name": "Research archive terminal", "login": 566, "server": "Test broker", "account_mode": "hedging",
+                "terminal_path": r"C:\MT5-566\terminal64.exe", "data_path": r"C:\MT5-Data-566",
+                "mappings": {"US100": {"portfolio_sha": BUNDLED_SHA256, "feed_verified": True, "archive_digest": digest}},
+            })
+            body = {"profile_id": profile["id"], "initial_equity": 100_000, "portfolio_sha256": revision["sha256"]}
+            with patch.object(config, "get_approved_profile", return_value=profile), patch("quant_engine.web.MT5Reader") as reader:
+                status, result = self.request("POST", "/api/replay/saved-archive", body)
+                self.assertEqual(status, 200, result)
+                self.assertTrue(result["strategy_portfolio"]["research_only"])
+                self.assertGreater(result["summary"]["turnover"], 0)
+                self.assertEqual(result["archive"]["start_utc"], export.index[0].tz_convert("UTC").isoformat())
+                self.assertEqual(result["archive"]["source_timezone"], "Europe/Helsinki")
+                status, failure = self.request("POST", f"/api/mt5/profiles/{profile['id']}/reuse-live-feed", {
+                    "revision": profile["revision"], "sha256": revision["sha256"],
+                })
+                self.assertEqual(status, 400)
+                self.assertIn("research-only", failure["error"])
+                reader.assert_not_called()
+            self.assertEqual(config.profile(profile["id"]), profile)
+            with patch("quant_engine.web.REPLAY_ARCHIVE", path):
+                status, local = self.request("POST", "/api/replay/archive", body)
+                self.assertEqual(status, 200, local)
+                self.assertEqual(local["summary"], result["summary"])
+                self.assertEqual(local["archive"]["source_timezone"], result["archive"]["source_timezone"])
+            status, failure = self.request("POST", "/api/replay/demo", body)
+            self.assertEqual(status, 400)
+            self.assertIn("Choose a historical data source", failure["error"])
+            path.write_bytes(b"changed archive")
+            status, failure = self.request("POST", "/api/replay/saved-archive", body)
+            self.assertEqual(status, 400)
+            self.assertIn("archive has changed", failure["error"])
 
     def test_delete_detaches_allocations_from_every_mt5_profile(self):
         with TemporaryDirectory() as directory:
