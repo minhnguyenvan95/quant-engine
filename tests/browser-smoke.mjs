@@ -97,11 +97,18 @@ try {
   await until(() => evaluate("document.querySelector('#account-title')?.textContent"));
   assert.equal(await evaluate("document.documentElement.lang"), "en");
   await evaluate("document.querySelector('#advance-one').click()");
-  await until(() => evaluate("!document.querySelector('#equity-chart').hidden && document.querySelector('#market-state').textContent.includes('UTC')"));
+  await until(() => evaluate("!document.querySelector('#equity-chart').hidden && document.querySelector('#market-state').textContent.includes('GMT+7')"));
   assert.match(await evaluate("document.querySelector('#equity-chart').previousElementSibling.textContent"), /USD/);
   assert.match(await evaluate("document.querySelector('#drawdown-chart:not([hidden])').previousElementSibling.textContent"), /%/);
   await evaluate("document.querySelector('[data-page=fills]').click()");
   await until(() => evaluate("Boolean(document.querySelector('#fill-list tbody tr'))"));
+  assert.match(await evaluate("document.querySelector('#fill-list tbody tr').textContent"), /p_e8c496f237fcec520c91.*lot/);
+  assert.deepEqual(await evaluate(`(() => {
+    liveFills({ snapshot: { account: { currency: "USD", observed_at: new Date().toISOString() }, deals: [{
+      time_msc: Date.parse("2026-12-22T23:05:04Z"), time_utc: "2026-12-22T21:05:04+00:00", ticket: "123", type: 0,
+    }] } });
+    return Array.from(document.querySelector('#fill-list tbody tr').cells, cell => cell.textContent).slice(0, 2);
+  })()`), ["2026-12-22 23:05:04", "2026-12-23 04:05:04"]);
   await evaluate("document.querySelector('[data-page=portfolios]').click()");
   assert.equal(await evaluate("document.querySelector('.account-select').hidden"), true);
   await until(() => evaluate("document.querySelector('#manual-portfolio-result').textContent.includes('No target set')"));
@@ -121,8 +128,11 @@ try {
   })()`);
   await until(() => evaluate("document.querySelector('#manual-portfolio-result').textContent.includes('Flat')"));
   await until(() => evaluate("document.querySelectorAll('.portfolio-account-row').length === 2"));
+  assert.equal(await evaluate("document.querySelector('.portfolio-card .portfolio-revision').textContent"),
+    `Revision ${portfolio.sha256.slice(0, 12)}`);
   const secondRow = `.portfolio-account-row[data-account-id="${second.id}"]`;
   assert.match(await evaluate(`document.querySelector(${JSON.stringify(secondRow)}).textContent`), /1,500\.00 USD/);
+  assert.match(await evaluate("document.querySelector('[data-profit-portfolio]').textContent"), /Simulation Net Profit .*USD/);
   assert.match(await evaluate("document.querySelector('.portfolio-card-stats').textContent"), /Full History Max Drawdown · -7\.87%/);
   assert.match(await evaluate(`document.querySelector(${JSON.stringify(secondRow)}).textContent`), /Est\. Max Drawdown · -118\.12 USD/);
   const secondSwitch = `${secondRow} [role="switch"]`;
@@ -132,11 +142,34 @@ try {
   await evaluate(`Array.from(document.querySelectorAll('#portfolio-list button'))
     .find((control) => control.textContent === 'View Portfolio').click()`);
   await until(() => evaluate("document.querySelector('#portfolio-detail').open"));
+  assert.equal(await evaluate("document.querySelector('#portfolio-detail .portfolio-revision').textContent"),
+    `Revision ${portfolio.sha256.slice(0, 12)}`);
+  await until(() => evaluate("document.querySelectorAll('.portfolio-performance canvas:not([hidden])').length === 3"));
+  assert.match(await evaluate("document.querySelector('.portfolio-performance .portfolio-live-figures').textContent"), /Net Profit .*USD/);
   await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 2, y: 2, button: "left", clickCount: 1 });
   await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 2, y: 2, button: "left", clickCount: 1 });
   assert.equal(await evaluate("document.querySelector('#portfolio-detail').open"), true);
   assert.equal(await evaluate("document.querySelector('#portfolio-detail svg.portfolio-graph').getAttribute('role')"), "img");
   assert.equal(await evaluate("document.querySelector('#portfolio-detail form select') === null"), true);
+  await evaluate(`{
+    const originalFetch = window.fetch;
+    const account = { id: "a".repeat(32), revision: 8, mappings: { US100: { feed_verified: true, archive_digest: "b".repeat(64) } } };
+    const form = liveArchiveForm(account, { sha256: ${JSON.stringify(portfolio.sha256)} }, (updated) => {
+      window.reusedArchive = updated.revision;
+      form.remove();
+    });
+    window.fetch = (path, init) => {
+      if (!path.endsWith("/reuse-live-feed")) return originalFetch(path, init);
+      window.fetch = originalFetch;
+      window.reuseRequest = JSON.parse(init.body);
+      return Promise.resolve(new Response(JSON.stringify({ revision: 9 })));
+    };
+    document.querySelector("#portfolio-detail").append(form);
+    form.open = true;
+    form.querySelector("button").click();
+  }`);
+  await until(() => evaluate("window.reusedArchive === 9"));
+  assert.deepEqual(await evaluate("window.reuseRequest"), { revision: 8, sha256: portfolio.sha256 });
   assert.equal(await evaluate("document.querySelectorAll('#portfolio-detail [role=switch]').length"), 2);
   assert.equal(await evaluate("document.querySelectorAll('#portfolio-detail input[type=checkbox]').length"), 0);
   assert.equal(await evaluate("document.querySelector('#portfolio-detail').textContent.includes('SHA-256')"), false);
@@ -244,7 +277,7 @@ try {
   assert.match(await evaluate("document.querySelector('#replay-metrics').textContent"), /Final Equity/);
   assert.match(await evaluate("document.querySelector('#replay-chart:not([hidden])').previousElementSibling.textContent"), /USD/);
   assert.match(await evaluate("document.querySelector('#replay-drawdown-chart:not([hidden])').previousElementSibling.textContent"), /%/);
-  await send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Bangkok" });
+  await send("Emulation.setTimezoneOverride", { timezoneId: "America/Los_Angeles" });
   await evaluate(`{
     const fetchOriginal = window.fetch;
     window.fetch = (url, init) => {

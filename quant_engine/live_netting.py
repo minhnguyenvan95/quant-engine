@@ -147,9 +147,13 @@ def load_net_book(db, profile, snapshot, owned, origins, realized, contract):
             if price <= 0:
                 raise TradeBlocked("An existing portfolio position has no verified entry price.")
             book.transfer({origins[row["identifier"]]: _signed(row, row["volume"])}, price, contract)
-        for deal in snapshot["deals"]:
-            if deal.get("position_id") in origins:
-                book.event("deal:" + deal["ticket"], {"legacy": True})
+        # Old, individually owned fills remain attributable after the switch to a shared book.
+        legacy = {deal["ticket"] for deal in snapshot["deals"] if deal.get("position_id") in origins}
+        legacy.update(row["ticket"] for row in db.execute(
+            "SELECT ticket, position_id FROM live_portfolio_deals WHERE account_id=?", (identity,),
+        ) if row["position_id"] in origins)
+        for ticket in sorted(legacy):
+            book.event("deal:" + ticket, {"legacy": True})
     held = sum((_signed(row, row["volume"]) for row in owned), ZERO)
     if sum(book.lots.values(), ZERO) != held:
         raise TradeBlocked("Shared portfolio lots do not reconcile to the live MT5 position.")
@@ -157,20 +161,25 @@ def load_net_book(db, profile, snapshot, owned, origins, realized, contract):
     return book
 
 
-def allocated_capital(profile, snapshot, book, owned, mark, contract):
-    digits = profile["currency_digits"]
+def marked_profit(book, owned, mark, contract, digits, members):
     swaps = {}
     for side in (0, 1):
         swap = sum((decimal(row["swap"]) for row in owned if row["type"] == side), ZERO)
         weights = {key: abs(lots) for key, lots in book.lots.items() if lots and (lots > 0) == (side == 0)}
         swaps.update(distribute_minor(minor_units(swap, digits), weights))
+    return {key: book.marked(key, mark, contract) + Decimal(swaps.get(key, 0)).scaleb(-digits) for key in members}
+
+
+def allocated_capital(profile, snapshot, book, owned, mark, contract):
+    digits = profile["currency_digits"]
+    profit = marked_profit(book, owned, mark, contract, digits,
+                           [row.get("allocation_id") or row["sha256"] for row in profile["allocations"]])
     nav, principal = {}, {}
     for row in profile["allocations"]:
         key = row.get("allocation_id") or row["sha256"]
         funded = decimal(row["initial_budget"])
         principal[key] = int(funded.scaleb(digits))
-        marked = funded + book.marked(key, mark, contract)
-        nav[key] = max(0, int(marked.scaleb(digits) + swaps.get(key, 0)))
+        nav[key] = max(0, int((funded + profit[key]).scaleb(digits)))
     account = snapshot["account"]
     balance = int(decimal(account["balance"]).scaleb(digits))
     equity = int(decimal(account["equity"]).scaleb(digits))

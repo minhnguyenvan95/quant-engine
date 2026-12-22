@@ -49,6 +49,13 @@ h2 { font-size: 17px; font-weight: 720; }
 .split { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 14px; }
 .chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .replay-charts { margin-top: 14px; }
+.portfolio-performance { margin: 16px 0 22px; }
+.portfolio-performance label { max-width: 360px; margin-bottom: 8px; }
+.portfolio-live-figures { display: grid; gap: 3px; }
+.portfolio-performance .portfolio-live-figures { margin-bottom: 12px; }
+.portfolio-chart-grid { margin-top: 10px; }
+.portfolio-chart-grid h4 { margin: 0 0 8px; }
+.portfolio-chart-grid article:last-child { grid-column: 1 / -1; }
 .chart-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 8px; }
 .chart-value strong { color: var(--green); font-size: 21px; font-variant-numeric: tabular-nums; }
 .chart-drawdown .chart-value strong { color: var(--red); }
@@ -60,6 +67,7 @@ h2 { font-size: 17px; font-weight: 720; }
 .portfolio-card { display: grid; align-content: start; gap: 12px; min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: linear-gradient(155deg, #fff 30%, #f4faf8); cursor: pointer; transition: border-color .15s, transform .15s, box-shadow .15s; }
 .portfolio-card:hover, .portfolio-card:focus-visible { border-color: #74bda9; box-shadow: 0 8px 22px #15323a12; transform: translateY(-2px); }
 .portfolio-card h3 { overflow-wrap: anywhere; font-size: 16px; }
+.portfolio-revision { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .portfolio-card-stats { display: grid; gap: 7px; padding: 10px 0; border-block: 1px solid var(--line); font-size: 13px; font-variant-numeric: tabular-nums; }
 .portfolio-card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .portfolio-account-rows { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }

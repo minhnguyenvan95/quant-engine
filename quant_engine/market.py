@@ -46,13 +46,17 @@ def validate_m1(bars: pd.DataFrame) -> pd.DataFrame:
     index = index.tz_convert("UTC").as_unit("ns")
     if not index.equals(index.floor("min")):
         raise ValueError("Expected minute-aligned bar opens")
-    bars = bars.loc[:, list(BAR_FIELDS)].astype("float64").set_axis(index)
-    prices = bars[["open", "high", "low", "close"]]
+    ordered = bars if tuple(bars.columns) == BAR_FIELDS else bars.loc[:, list(BAR_FIELDS)]
+    bars = ordered.astype("float64")
+    bars.index = index
+    columns = [bars[name].to_numpy() for name in BAR_FIELDS]
+    opens, highs, lows, closes = columns[:4]
     if (
-        not np.isfinite(bars.to_numpy()).all() or (prices <= 0).any().any()
-        or (bars[["tickvol", "vol", "spread"]] < 0).any().any()
-        or (prices.high < prices[["open", "close", "low"]].max(axis=1)).any()
-        or (prices.low > prices[["open", "close", "high"]].min(axis=1)).any()
+        any(not np.isfinite(column).all() for column in columns)
+        or any((price <= 0).any() for price in columns[:4])
+        or any((value < 0).any() for value in columns[4:])
+        or (highs < lows).any()
+        or any((price < lows).any() or (price > highs).any() for price in (opens, closes))
     ):
         raise ValueError("Invalid M1 prices, volumes or spreads")
     return bars

@@ -6,6 +6,7 @@ from decimal import Decimal
 import hashlib
 import json
 import logging
+import sqlite3
 from threading import Lock
 
 import pandas as pd
@@ -13,20 +14,31 @@ import pandas as pd
 from .connected_allocations import live_capital
 from .error_logs import ErrorLogs
 from .execution import Instrument
+from .frozen_signals import prepare_live_bars
 from .ledger import ZERO, decimal, external_fill
 from .live_feed import LiveFeed, SYMBOL, contract_snapshot, portfolio_feed
-from .live_netting import NET_ALLOCATION, allocated_capital, load_net_book, net_targets
+from .live_netting import NET_ALLOCATION, allocated_capital, load_net_book, marked_profit, net_targets
 from .live_readiness import reviewed_execution_window
 from .mt5_adapter import MT5Unavailable
 from .mt5_execution import MAGIC, TradeBlocked, _quantity, opposite_signal_reason
+from .portfolio_performance import record_equity, record_signals, sample_binding
 
 
 LOG = logging.getLogger(__name__)
 ACTION_RESERVE = timedelta(minutes=5)
+TRADE_MODE_CLOSE_ONLY = 3
+TRADE_MODE_FULL = 4
 
 
 def _money(deal):
     return sum((decimal(deal[field]) for field in ("profit", "commission", "fee", "swap")), Decimal(0))
+
+
+def _compatible_feed(mapping, sha256):
+    feed = portfolio_feed(mapping, sha256)
+    if feed and feed.get("contract") == mapping.get("contract") and feed.get("market_clock") == mapping.get("market_clock"):
+        return feed
+    return None
 
 
 def portfolio_book(storage, profile, snapshot):
@@ -35,6 +47,8 @@ def portfolio_book(storage, profile, snapshot):
     observed = snapshot["account"]["observed_at"]
     with storage.connect(write=True) as db:
         past = db.execute("SELECT observed_at FROM live_portfolio_coverage WHERE account_id=?", (identity,)).fetchone()
+        if past and past[0] > observed:
+            raise TradeBlocked("A newer MT5 snapshot already updated the portfolio deal ledger.")
         records = db.execute(
             """SELECT intent_id, action, symbol, evidence FROM broker_intents
                WHERE account_id=? AND action IN ('buy','sell') AND state IN ('DONE','PARTIAL') 
@@ -199,6 +213,8 @@ class ConnectedPortfolio:
         self.error_logs = ErrorLogs(storage)
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mt5-signal")
         self.lock = Lock()
+        # MT5 reads can overlap. Parsing and evaluating full M1 histories share the memory budget.
+        self.signal_work = Lock()
         self.pending = {}
         self.feeds = {}
 
@@ -207,23 +223,79 @@ class ConnectedPortfolio:
             self.stopping = True
         self.pool.shutdown(wait=True, cancel_futures=True)
 
+    def observe_performance(self, profile, snapshot, reader):
+        """Sample marked P&L even when the strategy is paused or the market is closed."""
+        allocations = {row["allocation_id"]: row for row in profile["allocations"] if row.get("allocation_id")}
+        if not allocations or snapshot.get("history_complete") is not True:
+            return
+        identity = profile["id"]
+        if any(snapshot["account"].get(key) != profile.get(key) for key in ("login", "server", "currency")):
+            return
+        binding = sample_binding(profile)
+        observed = snapshot["account"]["observed_at"]
+        try:
+            with self.storage.connect() as db:
+                row = db.execute("SELECT state FROM live_net_books WHERE account_id=?", (identity,)).fetchone()
+            origins, realized = portfolio_book(self.storage, profile, snapshot)
+            owned = [row for row in snapshot["positions"] if row.get("identifier") in origins
+                     and row.get("symbol") == SYMBOL and row.get("magic") == MAGIC]
+            mark = ZERO
+            if row and not owned and any(decimal(lots) for lots in json.loads(row["state"])["lots"].values()):
+                quote = reader().instrument(SYMBOL).get("quote")
+                if quote and quote["current"]:
+                    mark = decimal(quote["ask"])
+            if owned and row:
+                mark = decimal(owned[0]["price_current"])
+                if mark <= 0:
+                    raise TradeBlocked("MT5 has no mark for the shared portfolio positions.")
+            with self.storage.connect(write=True) as db:
+                latest = db.execute("SELECT observed_at FROM live_portfolio_coverage WHERE account_id=?", (identity,)).fetchone()
+                if latest and latest["observed_at"] > observed:
+                    return
+                if row:
+                    spec = profile["mappings"]["US100"]["contract"]
+                    contract, digits = decimal(spec["trade_contract_size"]), profile["currency_digits"]
+                    book = load_net_book(db, profile, snapshot, owned, origins, realized, contract)
+                    if not mark and any(book.lots.values()):
+                        return  # Retain the previous mark until the broker can price the virtual positions.
+                    residual, tolerance = book.reconcile_cash(owned, realized, mark, contract, digits)
+                    if abs(residual) > tolerance:
+                        return
+                    profits = marked_profit(book, owned, mark, contract, digits, allocations)
+                else:
+                    if NET_ALLOCATION in origins.values():
+                        return
+                    profits = {key: realized.get(key, ZERO) for key in allocations}
+                    for position in owned:
+                        key = origins[position["identifier"]]
+                        if key in profits:
+                            profits[key] += decimal(position["profit"]) + decimal(position["swap"])
+                record_equity(db, identity, binding, observed,
+                              {key: (profit, decimal(allocations[key]["initial_budget"]) + profit)
+                               for key, profit in profits.items()})
+        except (ValueError, ArithmeticError, KeyError, MT5Unavailable, OSError, sqlite3.Error):
+            LOG.debug("Portfolio P&L sample unavailable for %s", identity, exc_info=True)
+
     def _completed(self, profile_id, archive_mapping, artifact, stamp, start, reader):
         metadata = artifact["metadata"]
         feed_key = profile_id, archive_mapping["archive_digest"], metadata["ACCOUNT_CONFIG"]["source_timezone"]
         with self.lock:
             feed = self.feeds.get(feed_key)
         if feed is None:
-            feed = LiveFeed.open(self.feed_directory, archive_mapping, json.dumps(metadata))
+            with self.signal_work:
+                feed = LiveFeed.open(self.feed_directory, archive_mapping, json.dumps(metadata))
             with self.lock:
                 self.feeds[feed_key] = feed
         return feed.completed(reader, stamp, start)
 
-    def _market(self, archive_mapping, reader):
+    def _market(self, archive_mapping, reader, *, reductions_only=False):
         market = reader.instrument(SYMBOL)
         if contract_snapshot(market) != archive_mapping["contract"]:
             raise TradeBlocked("The live US100 contract changed after verification.")
         quote = market.get("quote")
-        if not quote or not quote["current"] or market["contract"]["trade_mode"] != 4:
+        mode = market["contract"]["trade_mode"]
+        allowed = mode == TRADE_MODE_FULL or (reductions_only and mode == TRADE_MODE_CLOSE_ONLY)
+        if not quote or not quote["current"] or not allowed:
             raise TradeBlocked("MT5 did not confirm a fresh, tradable US100 quote.")
         spec = archive_mapping["contract"]
         limit = market["contract"]["volume_limit"]
@@ -234,33 +306,47 @@ class ConnectedPortfolio:
 
     def _calculate(self, profile_id, archive_mapping, allocation, stamp, start, reader):
         sha256 = allocation["sha256"]
-        instrument, quote = self._market(archive_mapping, reader)
+        adapter = self.registry.signal_adapter(sha256)
+        flat = adapter.is_weekly_flat(stamp)
+        instrument, quote = self._market(archive_mapping, reader, reductions_only=flat)
+        if flat:
+            return 0., instrument, quote
         bars = self._completed(profile_id, archive_mapping, self.registry.get(sha256), stamp, start, reader)
-        target = self.registry.signal_adapter(sha256).target(bars, as_of_open=stamp, allocated_equity=1)
+        with self.signal_work:
+            target = adapter.target(bars, as_of_open=stamp, allocated_equity=1)
         return target["net_target"], instrument, quote
 
     def _calculate_many(self, profile_id, mapping, allocations, stamp, start, reader):
-        instrument, quote = self._market(mapping, reader)
         groups, fractions = {}, {}
+        feeds = {row["sha256"]: _compatible_feed(mapping, row["sha256"]) for row in allocations}
+        missing = [sha[:12] for sha, feed in feeds.items() if feed is None]
+        if missing:
+            raise TradeBlocked("Attach a compatible M1 archive for each portfolio revision: " + ", ".join(missing) + ".")
         for allocation in allocations:
             sha256 = allocation["sha256"]
-            feed = portfolio_feed(mapping, sha256)
-            if (not feed or not feed.get("feed_verified") or feed["contract"] != mapping["contract"]
-                    or feed.get("market_clock") != mapping.get("market_clock")):
-                raise TradeBlocked(f"Attach a compatible M1 archive verified for portfolio {sha256[:12]}.")
+            adapter = self.registry.signal_adapter(sha256)
+            if adapter.is_weekly_flat(stamp):
+                fractions[allocation["allocation_id"]] = 0.
+                continue
+            feed = feeds[sha256]
             artifact = self.registry.get(sha256)
             timezone = artifact["metadata"]["ACCOUNT_CONFIG"]["source_timezone"]
             key = feed["archive_digest"], timezone
-            groups.setdefault(key, []).append((allocation, feed, artifact))
-        with self.lock:
-            self.feeds = {key: value for key, value in self.feeds.items()
-                          if key[0] != profile_id or key[1:] in groups}
+            groups.setdefault(key, []).append((allocation, feed, artifact, adapter))
+        instrument, quote = self._market(mapping, reader, reductions_only=not groups)
+        if groups:
+            with self.lock:
+                self.feeds = {key: value for key, value in self.feeds.items()
+                              if key[0] != profile_id or key[1:] in groups}
         for group in groups.values():
-            _, feed, artifact = group[0]
-            bars = self._completed(profile_id, feed, artifact, stamp, start, reader)
-            for allocation, _, _ in group:
-                target = self.registry.signal_adapter(allocation["sha256"]).target(bars, as_of_open=stamp, allocated_equity=1)
-                fractions[allocation["allocation_id"]] = target["net_target"]
+            _, feed, artifact, _ = group[0]
+            completed = self._completed(profile_id, feed, artifact, stamp, start, reader)
+            with self.signal_work:
+                bars = prepare_live_bars(completed, stamp)
+                del completed
+                for allocation, _, _, adapter in group:
+                    fractions[allocation["allocation_id"]], _ = adapter.live_exposure(bars)
+                del bars
         return fractions, instrument, quote
 
     def cycle(self, profile, snapshot, risk, reader, *, now=None, blackout=None):
@@ -283,7 +369,8 @@ class ConnectedPortfolio:
             if "target_lots" in result:
                 message += f" · held {result['held_lots']} lot · target {result['target_lots']} lot"
             reasons["cycle"] = message
-        self.error_logs.blockers("Portfolio decision", identity, SYMBOL, reasons)
+        if result["status"] != "calculating":
+            self.error_logs.blockers("Portfolio decision", identity, SYMBOL, reasons)
         return result
 
     def _cycle(self, profile, snapshot, risk, reader, now, stamp, status, blackout):
@@ -327,8 +414,8 @@ class ConnectedPortfolio:
             row for row in portfolio_positions if origins[row["identifier"]] == allocation_id
         ]
         mapping = profile["mappings"]["US100"]
-        signal_mapping = portfolio_feed(mapping, allocation["sha256"]) if allocation else mapping
-        if not stopping and (not signal_mapping or signal_mapping.get("market_clock") != mapping.get("market_clock")):
+        signal_mapping = _compatible_feed(mapping, allocation["sha256"]) if allocation else mapping
+        if not stopping and not signal_mapping:
             raise TradeBlocked("Attach an archive verified for this exact portfolio revision.")
         if shared and (snapshot["account"]["account_mode"] != "hedging" or profile["currency"] != "USD"):
             raise TradeBlocked("Shared portfolio execution requires a verified USD hedging account.")
@@ -371,6 +458,15 @@ class ConnectedPortfolio:
                 return {**status, "status": "calculating"}
             signal, instrument, quote = item[1].result()
             mark = decimal(max(quote["ask"], quote["bid"]))
+            fractions = {key: _fraction(value) for key, value in signal.items()} if shared else {
+                allocation_id: _fraction(signal),
+            }
+            if fractions:
+                try:
+                    with self.storage.connect(write=True) as db:
+                        record_signals(db, identity, sample_binding(profile), stamp.isoformat(), fractions, mark)
+                except sqlite3.Error:
+                    LOG.exception("Could not save the portfolio signal for %s", identity)
         if shared:
             contract = decimal(instrument.contract_size)
             with self.storage.connect(write=True) as db:
@@ -458,6 +554,9 @@ class ConnectedPortfolio:
                   "manual_blackout_schedule": bool(manual_schedule),
                   "allocation_id": origins[position["identifier"]] if position else allocation_id,
                   "portfolio_sha": allocation["sha256"] if allocation else None,
+                  "allocation_members": {row["allocation_id"]: {"portfolio_id": row.get("portfolio_id"),
+                                                               "sha256": row["sha256"]}
+                                         for row in profile["allocations"] if row.get("allocation_id")},
                   "sizing": sizing,
                   "expected_positions": sorted((row["identifier"], str(_quantity(row["volume"])), row["type"], row["magic"])
                                                for row in book)}

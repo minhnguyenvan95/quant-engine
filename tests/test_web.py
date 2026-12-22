@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from quant_engine.artifacts import BUNDLED_PATH, BUNDLED_SHA256
 from quant_engine.demo import demo_bars
+from quant_engine.live_feed import archive_digest
 from quant_engine.manual_portfolio import ManualPortfolioSample
 from quant_engine.mt5_adapter import MT5Unavailable
 from quant_engine.mt5_execution import MAGIC
@@ -632,6 +633,55 @@ class WebTests(unittest.TestCase):
             self.assertTrue(updated["allocations"][0]["enabled"])
             self.assertEqual(self.request("POST", path, request)[0], 409)
             self.assertEqual(config.profile(profile["id"])["allocations"], updated["allocations"])
+
+    def test_reuses_an_existing_m1_archive_for_another_revision(self):
+        app = self.application
+        config = app.configuration
+        artifact = app.registry.register(BUNDLED_PATH.read_bytes() + b"\n# Reuse the saved M1 archive fixture\n")
+        with TemporaryDirectory() as folder, patch.object(app, "feed_directory", Path(folder)):
+            source = Path(folder) / "upload.tsv"
+            source.write_bytes(b"existing broker archive")
+            digest = archive_digest(source)
+            archive = source.rename(Path(folder) / (digest + ".tsv"))
+            published_at = archive.stat().st_mtime_ns
+            profile = config.write_profile({
+                "name": "Archive terminal", "login": 565, "server": "Test broker", "account_mode": "hedging",
+                "terminal_path": r"C:\MT5-565\terminal64.exe", "data_path": r"C:\MT5-Data-565",
+                "mappings": {"US100": {"portfolio_sha": BUNDLED_SHA256, "feed_verified": True,
+                                       "evidence_reference": "Broker export", "archive_digest": digest}},
+            })
+            policy = config.global_settings()
+            config.write_global({
+                **policy, "approved_terminals": [*policy["approved_terminals"], profile["terminal_path"]],
+            }, expected_revision=policy["revision"])
+            path = f"/api/mt5/profiles/{profile['id']}/reuse-live-feed"
+            body = {"revision": profile["revision"], "sha256": artifact["sha256"]}
+            self.assertEqual(self.request("POST", path, body, protected=False)[0], 403)
+            with (patch("quant_engine.web.load_archive", return_value=demo_bars()) as load,
+                  patch.object(app.registry, "signal_adapter") as adapter,
+                  patch("quant_engine.web.MT5Reader", autospec=True),
+                  patch("quant_engine.web.contract_snapshot", return_value={"point": artifact["metadata"]["ACCOUNT_CONFIG"]["point_size"]}),
+                  patch("quant_engine.web.match_broker_clock", return_value=None) as broker,
+                  patch("quant_engine.web.publish_archive") as publish):
+                adapter.return_value.verify_development.return_value = 100
+                status, updated = self.request("POST", path, body)
+                self.assertEqual(status, 200)
+                saved = updated["mappings"]["US100"]
+                self.assertEqual(set(saved["portfolio_feeds"]), {BUNDLED_SHA256, artifact["sha256"]})
+                self.assertEqual((saved["archive_digest"], saved["evidence_reference"], saved["verified_development_signals"]),
+                                 (digest, "Broker export", 100))
+                self.assertEqual(updated["allocations"], profile["allocations"])
+                self.assertEqual(archive.stat().st_mtime_ns, published_at)
+                self.assertEqual(list(Path(folder).iterdir()), [archive])
+                publish.assert_not_called()
+                load.assert_called_once_with(archive, artifact["metadata"])
+                broker.assert_called_once()
+                self.assertEqual(self.request("POST", path, body)[0], 409)
+                archive.write_bytes(b"changed archive")
+                status, error = self.request("POST", path, {**body, "revision": updated["revision"]})
+                self.assertEqual(status, 400)
+                self.assertIn("saved M1 archive has changed", error["error"])
+                self.assertEqual(config.profile(profile["id"])["revision"], updated["revision"])
 
     def test_delete_detaches_allocations_from_every_mt5_profile(self):
         with TemporaryDirectory() as directory:

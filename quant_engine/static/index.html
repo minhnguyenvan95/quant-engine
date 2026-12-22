@@ -161,7 +161,7 @@
     </section>
     <section id="fills" class="page" hidden>
       <article class="panel">
-        <div class="panel-heading"><h2 id="fill-heading">Simulated Fills</h2><span id="fill-time-source" class="badge">UTC</span></div>
+        <div class="panel-heading"><h2 id="fill-heading">Simulated Fills</h2><span id="fill-time-source" class="badge">GMT+7</span></div>
         <p id="fill-source" class="source-banner" hidden></p>
         <div id="live-fill-filters" class="trade-filters" hidden>
           <label>Symbol, ticket, or portfolio<input id="live-fill-search" type="search" placeholder="Search trades"></label>
@@ -229,7 +229,7 @@
           <label>Account<select id="usage-account"></select></label>
         </div>
         <div id="usage-chart" class="usage-chart" role="group" aria-label="MT5 API calls by hour"></div>
-        <p class="muted usage-note">Last 24 hours, grouped in UTC. The first and current hours may be partial.</p>
+        <p class="muted usage-note">Last 24 hours, shown in GMT+7. The first and current hours may be partial.</p>
       </article>
       <article class="panel">
         <h2>Call Breakdown</h2>
@@ -297,11 +297,11 @@
             <label>Symbol<input name="symbol" value="US100.cash"></label>
           </div>
           <div class="form-row">
-            <label>Start (local time)<input name="start_local" type="datetime-local"></label>
-            <label>End (local time)<input name="end_local" type="datetime-local"></label>
+            <label>Start (GMT+7)<input name="start_local" type="datetime-local"></label>
+            <label>End (GMT+7)<input name="end_local" type="datetime-local"></label>
           </div>
         </div>
-        <p class="muted">Replay uses the M1 data to estimate the Friday market close. It exits positions 30 minutes before that time and blocks entries until trading resumes.</p>
+        <p class="muted">Replay exits positions 30 minutes before the weekly market close and blocks entries until the next trading week. Portfolio export schedules include early-close exceptions.</p>
         <button>Run Replay</button>
         <p id="replay-progress" class="muted" role="status" hidden></p>
       </form>

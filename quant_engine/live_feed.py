@@ -154,12 +154,12 @@ class LiveFeed:
         if broker.index[-1] != stamp - MINUTE:
             raise TradeBlocked("MT5 has not published the latest completed M1 candle.")
         previous = base if self.tail is not None else self.archive.iloc[0:0]
-        self.tail = pd.concat([previous.loc[previous.index < overlap.index[0]], broker])
-        appended = self.tail.loc[self.tail.index > self.archive.index[-1]]
-        frame = pd.concat([self.archive, appended])
+        tail = pd.concat([previous.loc[previous.index < overlap.index[0]], broker])
+        appended = tail.loc[tail.index > self.archive.index[-1]]
         session_start = max(pd.Timestamp(reviewed_start).ceil("min"), self.archive.index[-1] + MINUTE)
         if session_start < stamp:
-            recent = frame.loc[session_start:stamp - MINUTE]
+            recent = appended.loc[session_start:stamp - MINUTE]
             if len(recent) != int((stamp - session_start) / MINUTE):
                 raise TradeBlocked("An M1 candle is missing within the reviewed execution window.")
-        return frame
+        self.tail = tail
+        return pd.concat([self.archive, appended])

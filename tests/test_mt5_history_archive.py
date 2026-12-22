@@ -7,7 +7,7 @@ import pandas as pd
 
 from quant_engine.live_feed import match_broker_clock
 from quant_engine.market import BAR_FIELDS
-from quant_engine.mt5_clock import FTMO_MARKET_CLOCK, broker_label, utc_from_label
+from quant_engine.mt5_clock import FTMO_MARKET_CLOCK, broker_label, display_times, utc_from_label
 from quant_engine.mt5_observations import MT5Observations
 
 
@@ -30,6 +30,22 @@ class MT5HistoryArchiveTests(unittest.TestCase):
                 return raw.loc[(raw.index >= start) & (raw.index < end)]
 
         self.assertEqual(match_broker_clock(overlap, Terminal(), ftmo=True), FTMO_MARKET_CLOCK)
+
+    def test_display_adds_verified_utc_without_replacing_mt5_times(self):
+        profile = {"mappings": {"US100": {"feed_verified": True, "market_clock": FTMO_MARKET_CLOCK}}}
+        for stamp in (datetime(2026, 7, 1, 21, 5, 4, 123000, tzinfo=timezone.utc),
+                      datetime(2026, 12, 22, 21, 5, 4, 123000, tzinfo=timezone.utc)):
+            with self.subTest(stamp=stamp):
+                millis = int(broker_label(stamp, FTMO_MARKET_CLOCK).timestamp() * 1000)
+                snapshot = {"deals": [{"time": millis // 1000, "time_msc": millis}],
+                            "orders": [{"time_setup": millis // 1000, "time_setup_msc": 0}]}
+                display = display_times(profile, snapshot)
+                self.assertEqual(display["deals"][0], {**snapshot["deals"][0], "time_utc": stamp.isoformat()})
+                self.assertEqual(display["orders"][0]["time_setup_utc"], stamp.replace(microsecond=0).isoformat())
+                self.assertIs(display_times({}, snapshot), snapshot)
+        ambiguous = int(datetime(2026, 11, 1, 8, 30, tzinfo=timezone.utc).timestamp())
+        snapshot = {"deals": [{"time": ambiguous}]}
+        self.assertEqual(display_times(profile, snapshot), snapshot)
 
     def test_full_deals_are_retained_after_merging_recent_snapshot(self):
         with TemporaryDirectory() as directory:

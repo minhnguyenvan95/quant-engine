@@ -133,6 +133,22 @@ CREATE TABLE IF NOT EXISTS live_net_events (
     PRIMARY KEY (account_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS live_net_events_intent ON live_net_events(account_id, intent_id);
+CREATE TABLE IF NOT EXISTS portfolio_samples (
+    account_id TEXT NOT NULL,
+    allocation_id TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    open_utc TEXT NOT NULL,
+    net_target REAL,
+    price REAL,
+    profit_at TEXT,
+    net_profit REAL,
+    equity REAL,
+    PRIMARY KEY (account_id, allocation_id, binding, open_utc)
+);
+CREATE INDEX IF NOT EXISTS portfolio_samples_signal ON portfolio_samples(account_id, allocation_id, binding, open_utc)
+    WHERE net_target IS NOT NULL;
+CREATE INDEX IF NOT EXISTS portfolio_samples_equity ON portfolio_samples(account_id, allocation_id, binding, open_utc)
+    WHERE equity IS NOT NULL;
 CREATE TABLE IF NOT EXISTS trading_blackouts (
     id INTEGER PRIMARY KEY,
     event_utc TEXT NOT NULL,

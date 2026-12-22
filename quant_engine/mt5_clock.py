@@ -29,3 +29,40 @@ def utc_from_label(stamp, clock):
 def quote_epoch(seconds, clock):
     stamp = datetime.fromtimestamp(seconds, timezone.utc)
     return utc_from_label(stamp, clock).timestamp()
+
+
+def display_times(profile, snapshot):
+    """Add verified UTC instants for the dashboard while preserving the raw MT5 times."""
+    if snapshot is None:
+        return None
+    basis = snapshot.get("deal_time_basis")
+    if basis not in ("utc", FTMO_MARKET_CLOCK):
+        mapping = profile.get("mappings", {}).get("US100", {})
+        if mapping.get("feed_verified") is not True or "market_clock" not in mapping:
+            return snapshot
+        basis = mapping["market_clock"] or "utc"
+        if basis not in ("utc", FTMO_MARKET_CLOCK):
+            return snapshot
+
+    display = snapshot.copy()
+    for collection, field in (("deals", "time"), ("orders", "time_setup")):
+        if not snapshot.get(collection):
+            continue
+        rows = []
+        for row in snapshot[collection]:
+            millis = row.get(f"{field}_msc")
+            if type(millis) is not int or millis <= 0:
+                seconds = row.get(field)
+                millis = seconds * 1000 if type(seconds) is int else 0
+            if millis <= 0:
+                rows.append(row)
+                continue
+            try:
+                label = datetime.fromtimestamp(millis // 1000, timezone.utc) + timedelta(milliseconds=millis % 1000)
+                stamp = utc_from_label(label, basis)
+            except (OSError, OverflowError, ValueError):
+                rows.append(row)
+            else:
+                rows.append({**row, f"{field}_utc": stamp.isoformat()})
+        display[collection] = rows
+    return display

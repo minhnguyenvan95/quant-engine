@@ -33,6 +33,7 @@ from .engine import RevisionConflict, SimulationEngine, encode
 from .error_logs import ErrorLogs
 from .market import M1RangeError
 from .mt5_adapter import MT5HistoryMissing, MT5HistoryUnavailable, MT5Profile, MT5Unavailable
+from .mt5_clock import display_times
 from .mt5_observations import MT5Observations
 from .mt5_replay_history import MT5ReplayHistory
 from .mt5_worker import MT5Busy, PersistentMT5Observer, ProcessMT5Reader as MT5Reader, _hold_lock, probe_terminal
@@ -44,10 +45,12 @@ from .live_orders import LiveOrders, order_input
 from .manual_portfolio import ManualPortfolioSample, ManualTarget, live_sample_target, sample_enabled, sample_order
 from .mt5_execution import TradeBlocked, broker_permissions, portfolio_tag
 from .monitor import ConnectedMonitor, MonitorSnapshots
+from .portfolio_performance import performance, sample_binding
 from .registry import PortfolioRegistry
 from .risk import RiskPolicy
 from .simulator import simulate_history
 from .storage import Storage
+from .trade_attribution import attribute_deals
 from .trading_blackouts import TradingBlackouts
 
 
@@ -154,6 +157,11 @@ class WebApplication:
         approved = self.configuration.approved_terminal_paths()
         with self.storage.connect() as connection:
             checks = {row["profile_id"]: dict(row) for row in connection.execute("SELECT * FROM profile_health")}
+            for profile in profiles:
+                for allocation in profile["allocations"]:
+                    if allocation.get("allocation_id"):
+                        allocation["performance"] = performance(connection, profile["id"], allocation["allocation_id"],
+                                                                sample_binding(profile))
         for profile in profiles:
             current = checks.get(profile["id"])
             profile["last_check"] = current if current and current["profile_revision"] == profile["revision"] else None
@@ -175,6 +183,21 @@ class WebApplication:
                 if allocation.get("allocation_id"):
                     allocation["mt5_tag"] = portfolio_tag(allocation["allocation_id"])
         return profiles
+
+    def portfolio_performance(self, sha256):
+        self.registry.get(sha256)
+        accounts = []
+        with self.storage.connect() as db:
+            for profile in self.configuration.profiles():
+                for allocation in profile["allocations"]:
+                    if allocation["sha256"] == sha256:
+                        stats = performance(db, profile["id"], allocation.get("allocation_id"),
+                                            sample_binding(profile), history=True)
+                        accounts.append({"id": profile["id"], "name": profile["name"], "currency": profile["currency"],
+                                         "symbol": SYMBOL, "enabled": allocation["enabled"], **stats})
+        if self.simulation_enabled():
+            accounts.extend(self.engine.portfolio_performance(sha256))
+        return {"accounts": accounts}
 
     def create_profile(self, body):
         return self.configuration.write_profile(body)
@@ -229,9 +252,9 @@ class WebApplication:
         return result
 
     def mt5_dashboard(self, profile_id):
-        self.configuration.get_approved_profile(profile_id)
+        profile = self.configuration.get_approved_profile(profile_id)
         with self._profile_lock(profile_id):
-            return self._dashboard(profile_id)
+            return display_times(profile, self._dashboard(profile_id))
 
     def dashboard_for_display(self, profile_id):
         if self.monitor is None:
@@ -240,7 +263,7 @@ class WebApplication:
         if self._post_trade_refresh.get(profile_id) == profile["revision"]:
             with self._profile_lock(profile_id):
                 if self._post_trade_refresh.pop(profile_id, None) == profile["revision"]:
-                    return self._dashboard(profile_id, fresh=True)
+                    return display_times(profile, self._dashboard(profile_id, fresh=True))
         settings = self.configuration.global_settings()
         snapshot = self._display_snapshot(
             profile, datetime.now(timezone.utc), max_age=DASHBOARD_SNAPSHOT_MAX_AGE,
@@ -250,7 +273,7 @@ class WebApplication:
             self.mt5_usage.event(account_key(profile["server"], profile["login"]), "dashboard", "cache_miss")
             raise MT5Unavailable("Waiting for a fresh MT5 dashboard snapshot")
         self.mt5_usage.event(account_key(profile["server"], profile["login"]), "dashboard", "cache_hit")
-        return {**snapshot, "snapshot_source": "monitor_cache"}
+        return {**display_times(profile, snapshot), "snapshot_source": "monitor_cache"}
 
     def _display_snapshot(self, profile, now, *, max_age=DISPLAY_SNAPSHOT_MAX_AGE, settings_revision=None):
         cached = self._display_latest.get(profile["id"])
@@ -277,7 +300,7 @@ class WebApplication:
         health = self.monitor.heartbeat({**profile, "connection_configured": True})["status"] if self.monitor else "on_demand"
         self.mt5_usage.event(account_key(profile["server"], profile["login"]), "display",
                              "cache_hit" if snapshot is not None else "cache_miss")
-        return {"snapshot": snapshot, "max_age_seconds": DISPLAY_SNAPSHOT_MAX_AGE, "connection_status": health,
+        return {"snapshot": display_times(profile, snapshot), "max_age_seconds": DISPLAY_SNAPSHOT_MAX_AGE, "connection_status": health,
                 "as_of": now.isoformat()}
 
     def mt5_usage_summary(self):
@@ -399,7 +422,10 @@ class WebApplication:
                 readiness["blockers"].append({"code": "broker_state_unreconciled", "message": reconciliation["reason"]})
         elif live_worker and risk["phase"] != "active":
             runtime["reason"] = risk.get("reason")
+        if protect and reconciliation["current"]:
+            self.connected_portfolio.observe_performance(profile, snapshot, lambda: self.mt5_reader(profile_id))
         deals = [{key: value for key, value in row.items() if key != "comment"} for row in snapshot["deals"]]
+        attribute_deals(self.storage, profile, deals)
         manual = settings["mode"] == "live" and profile["execution_mode"] == "live" and broker_permissions(account)
         result = {**snapshot, "source": "metatrader5", "execution_mode": profile["execution_mode"],
                   "deals": deals, "equity_history": history, "daily_risk": risk,
@@ -560,23 +586,39 @@ class WebApplication:
             account = self._dashboard(profile_id)["account"]
             return update_connected_allocation(self.configuration, self.registry, profile_id, body, account=account)
 
-    def attach_live_feed(self, profile_id, revision, portfolio, reference, path):
+    def attach_live_feed(self, profile_id, revision, portfolio, reference=None, path=None):
         profile = self.configuration.get_approved_profile(profile_id)
-        if profile["revision"] != revision:
+        if type(revision) is not int or profile["revision"] != revision:
             raise RevisionConflict("Profile changed before the archive was verified")
         if profile["currency"] != "USD" or profile["account_mode"] != "hedging":
             raise TradeBlocked("The current live US100 adapter supports USD hedging accounts.")
-        if not re.fullmatch(r"[a-f0-9]{64}", portfolio) or not reference.strip() or len(reference) > 250:
+        if not isinstance(portfolio, str) or not re.fullmatch(r"[a-f0-9]{64}", portfolio):
+            raise TradeBlocked("Choose a portfolio revision for the M1 archive.")
+        existing_digest = None
+        if path is None:
+            saved = profile["mappings"].get("US100", {})
+            existing_digest = saved.get("archive_digest")
+            if (saved.get("feed_verified") is not True or not isinstance(existing_digest, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", existing_digest)):
+                raise TradeBlocked("Verify an M1 archive for this account before reusing it.")
+            path = self.feed_directory / (existing_digest + ".tsv")
+            reference = saved.get("evidence_reference")
+        if not isinstance(reference, str) or not reference.strip() or len(reference) > 250:
             raise TradeBlocked("Provide a portfolio and the reference for its complete M1 archive.")
         item = self.registry.get(portfolio)
         if not item["signal_compatible"] or (item["metadata"].get("VERIFICATION") or {}).get("passed") is not True:
             raise TradeBlocked("This export needs a compatible and verified frozen signal graph.")
+        try:
+            digest = archive_digest(path)
+        except OSError as exc:
+            raise TradeBlocked("The M1 archive could not be read. Upload a complete archive for this account.") from exc
+        if existing_digest and digest != existing_digest:
+            raise TradeBlocked("The saved M1 archive has changed. Upload a complete archive for this account.")
         archive = load_archive(path, item["metadata"])
         try:
             verified_signals = self.registry.signal_adapter(portfolio).verify_development(archive, item["metadata"])
         except (ValueError, KeyError) as exc:
             raise TradeBlocked(str(exc)) from exc
-        digest = archive_digest(path)
         canonical_dataset = dataset_fingerprint(digest, item["metadata"]["ACCOUNT_CONFIG"]["source_timezone"])
         probe_cutoff = datetime.now(timezone.utc) - timedelta(hours=3, minutes=1)
         overlap = archive.loc[:probe_cutoff].iloc[-30:]
@@ -594,7 +636,8 @@ class WebApplication:
             market_clock = match_broker_clock(
                 overlap, reader, ftmo=re.fullmatch(r"FTMO-Server[0-9]*", profile["server"], re.IGNORECASE) is not None,
             )
-            publish_archive(path, self.feed_directory, digest)
+            if existing_digest is None:
+                publish_archive(path, self.feed_directory, digest)
             mapping = {"broker_symbol": SYMBOL, "instrument_verified": True, "economics_verified": True,
                        "feed_verified": True, "evidence_reference": reference.strip(), "contract": contract,
                        "archive_digest": digest, "portfolio_sha": portfolio, "market_clock": market_clock,
@@ -624,21 +667,25 @@ class WebApplication:
 
     def mt5_trade_history(self, profile_id, *, backfill=False):
         profile = self.configuration.get_approved_profile(profile_id)
-        archive = self.observations.deal_archive(profile)
+        def archived(profile, archive):
+            if archive:
+                attribute_deals(self.storage, profile, archive["deals"])
+            return {"archive": display_times(profile, archive)}
+
         if not backfill:
-            return {"archive": archive}
+            return archived(profile, self.observations.deal_archive(profile))
         with self._profile_lock(profile_id):
             profile = self.configuration.get_approved_profile(profile_id)
             archive = self.observations.deal_archive(profile)
             if archive and 0 <= (
                 datetime.now(timezone.utc) - datetime.fromisoformat(archive["history_to_utc"])
             ).total_seconds() < DISPLAY_SNAPSHOT_MAX_AGE:
-                return {"archive": archive}
+                return archived(profile, archive)
             history = self.mt5_reader(profile_id).account_history()
             if self.configuration.profile(profile_id)["revision"] != profile["revision"]:
                 raise RevisionConflict("Profile changed while checking MT5 deal history")
             self.observations.update_deal_archive(profile, history, full=True)
-            return {"archive": self.observations.deal_archive(profile)}
+            return archived(profile, self.observations.deal_archive(profile))
 
     def save_ftmo_account(self, profile_id, body):
         with self._profile_lock(profile_id):
@@ -811,6 +858,9 @@ def handler_for(app):
                     return self.respond(200, app.global_risk())
                 if path == "/api/portfolios":
                     return self.respond(200, app.registry.list())
+                performance = re.fullmatch(r"/api/portfolios/([a-f0-9]{64})/performance", path)
+                if performance:
+                    return self.respond(200, app.portfolio_performance(performance[1]))
                 if path == "/api/mt5/profiles":
                     return self.respond(200, app.profiles())
                 archive = re.fullmatch(r"/api/mt5/profiles/([a-f0-9]{32})/trade-history", path)
@@ -906,7 +956,7 @@ def handler_for(app):
                         app.engine.set_risk_policy(account_id, RiskPolicy(**body), revision=revision)
                     return self.respond(200, app.engine.dashboard(account_id))
             profile = re.fullmatch(
-                r"/api/mt5/profiles/([a-f0-9]{32})(?:/(check|dashboard|allocations|market-orders|instrument-check|ftmo-account|live-feed|trade-history))?",
+                r"/api/mt5/profiles/([a-f0-9]{32})(?:/(check|dashboard|allocations|market-orders|instrument-check|ftmo-account|live-feed|reuse-live-feed|trade-history))?",
                 path,
             )
             if profile and self.command == "POST":
@@ -930,6 +980,9 @@ def handler_for(app):
                     return self.respond(200, app.save_ftmo_account(profile[1], self.json_body()))
                 if profile[2] == "trade-history":
                     return self.respond(200, app.mt5_trade_history(profile[1], backfill=True))
+                if profile[2] == "reuse-live-feed":
+                    body = self.json_body()
+                    return self.respond(200, app.attach_live_feed(profile[1], body.get("revision"), body.get("sha256")))
                 if profile[2] == "live-feed":
                     app.configuration.get_approved_profile(profile[1])
                     app.feed_directory.mkdir(parents=True, exist_ok=True)
@@ -943,6 +996,11 @@ def handler_for(app):
                     return self.respond(200, updated)
                 body = self.json_body()
                 return self.respond(200, app.update_profile(profile[1], body))
+            # Consume a small POST before closing the connection so the proxy can receive the 404.
+            length = self.headers.get("Content-Length", "0")
+            if self.command == "POST" and re.fullmatch(r"[0-9]{1,5}", length) and 0 < int(length) <= 64 * 1024:
+                self.connection.settimeout(30)
+                self.read_body(64 * 1024)
             self.respond(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
 
     return Handler

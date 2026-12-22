@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -11,13 +12,17 @@ from quant_engine.artifacts import BUNDLED_PATH, BUNDLED_SHA256
 from quant_engine.connected_allocations import live_capital
 from quant_engine.connected_portfolio import ConnectedPortfolio, _capital, order_for_target
 from quant_engine.execution import Instrument
+from quant_engine.frozen_signals import prepare_live_bars
 from quant_engine.live_feed import BAR_FIELDS, LiveFeed, archive_digest, publish_archive
-from quant_engine.live_netting import net_targets
+from quant_engine.live_netting import load_net_book, net_targets
 from quant_engine.live_orders import LiveOrders
 from quant_engine.live_readiness import POLICY_VERSION
 from quant_engine.mt5_execution import MAGIC, TradeBlocked, portfolio_tag
+from quant_engine.portfolio_performance import performance, sample_binding
 from quant_engine.registry import PortfolioRegistry
+from quant_engine.replay_session import WeeklyClose
 from quant_engine.storage import Storage
+from quant_engine.trade_attribution import attribute_deals
 
 
 class ConnectedPortfolioTests(unittest.TestCase):
@@ -31,7 +36,7 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.now = datetime(2026, 12, 18, 18, 4, 10, tzinfo=timezone.utc)
         self.profile = {
             "id": "a", "revision": 1, "program": "FTMO", "stage": "verification",
-            "currency": "USD", "currency_digits": 2,
+            "login": 100, "server": "Broker", "currency": "USD", "currency_digits": 2,
             "program_terms": {
                 "policy_id": "ftmo_2_step", "version": POLICY_VERSION, "evidence_reference": "Account terms",
                 "calendar_stage": "verification", "calendar_symbol": "US100.cash", "calendar_source": "Calendar",
@@ -46,6 +51,7 @@ class ConnectedPortfolioTests(unittest.TestCase):
         }
         self.snapshot = {
             "account": {"observed_at": self.now.isoformat(), "account_mode": "hedging", "broker_trade_mode": "real",
+                        "login": 100, "server": "Broker", "currency": "USD",
                         "trade_allowed": True, "trade_expert": True, "terminal_trade_allowed": True,
                         "balance": 100_000, "equity": 100_000},
             "positions": [], "orders": [], "deals": [], "history_complete": True,
@@ -97,12 +103,54 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.assertEqual((entry["source"], entry["symbol"]), ("Portfolio signal", "US100.cash"))
         self.assertIn("expired before an order decision", entry["message"])
 
+    def test_recalculating_does_not_repeat_an_unchanged_archive_blocker(self):
+        reason = "The archive does not match this portfolio revision."
+        with patch.object(self.runner, "_calculate", side_effect=TradeBlocked(reason)):
+            for _ in range(2):
+                self.assertEqual(self.cycle()["status"], "calculating")
+                self.runner.pending["a"][1].exception(timeout=2)
+                self.assertEqual(self.cycle()["reason"], reason)
+                self.now += timedelta(minutes=1)
+                self.snapshot["account"]["observed_at"] = self.now.isoformat()
+        entries = [entry for entry in self.runner.error_logs.page()["entries"] if entry["source"] == "Portfolio decision"]
+        self.assertEqual([entry["message"] for entry in entries], [reason])
+
     def test_target_reduces_the_existing_ticket_before_reversing(self):
         position = {"ticket": "12", "volume": 0.25, "type": 0}
         full = order_for_target([position], Decimal("-0.10"), Instrument())
         partial = order_for_target([position], Decimal("0.13"), Instrument())
         self.assertEqual(full, ("close", Decimal("0.25"), position))
         self.assertEqual(partial, ("close", Decimal("0.12"), position))
+
+    def test_weekly_close_signal_reduces_the_live_portfolio_to_flat(self):
+        self.now = datetime(2026, 12, 18, 21, 20, 10, tzinfo=timezone.utc)
+        self.snapshot["account"]["observed_at"] = self.now.isoformat()
+        self.profile["program_terms"]["execution_windows_utc"] = [[
+            (self.now - timedelta(hours=1)).isoformat(), (self.now + timedelta(minutes=29)).isoformat(),
+        ]]
+        self.snapshot["positions"].append({"symbol": "US100.cash", "identifier": "801", "ticket": "801", "magic": MAGIC,
+                                           "type": 0, "volume": 0.12, "profit": 0, "swap": 0})
+        adapter = self.runner.registry.signal_adapter(BUNDLED_SHA256)
+        weekly_close = WeeklyClose.from_config({"source_timezone": "Europe/Helsinki", "weekly_close": {"time": "23:50"}})
+        adapter = replace(adapter, weekly_close=weekly_close)
+        spec = self.profile["mappings"]["US100"]["contract"]
+        self.reader.instrument.return_value = {
+            "contract": {**spec, "trade_mode": 3, "volume_limit": 0},
+            "quote": {"bid": 100, "ask": 100, "current": True},
+        }
+        with (patch("quant_engine.connected_portfolio.portfolio_book", return_value=({"801": "allocation"}, {})),
+              patch.object(self.runner.registry, "signal_adapter", return_value=adapter),
+              patch("quant_engine.connected_portfolio.contract_snapshot", return_value=spec),
+              patch.object(self.runner, "_completed", side_effect=TradeBlocked("The last candle is missing")) as candles):
+            self.assertEqual(self.cycle()["status"], "calculating")
+            self.runner.pending["a"][1].result(timeout=2)
+            result = self.cycle()
+            with self.assertRaisesRegex(TradeBlocked, "tradable US100 quote"):
+                self.runner._market(self.profile["mappings"]["US100"], self.reader)
+        candles.assert_not_called()
+        self.assertEqual((result["target_lots"], result["order_status"]), ("0", "DONE"))
+        sent = self.reader.trade.call_args.args[0]
+        self.assertEqual((sent["action"], sent["ticket"], sent["volume"]), ("close", "801", "0.12"))
 
     def test_foreign_portfolio_blocks_opening_but_allows_closing_an_owned_ticket(self):
         book = self.snapshot["positions"]
@@ -124,6 +172,33 @@ class ConnectedPortfolioTests(unittest.TestCase):
             self.assertEqual(self.cycle()["order_status"], "DONE")
         sent = self.reader.trade.call_args.args[0]
         self.assertEqual((sent["action"], sent["ticket"], sent["allocation_id"]), ("close", "83", "allocation"))
+
+    def test_shared_calculation_prepares_one_m1_frame_and_skips_it_at_weekly_close(self):
+        second = self.runner.registry.register(BUNDLED_PATH.read_bytes() + b"\n# Shared weekly fixture\n")
+        allocations = self.profile["allocations"]
+        allocations.append({"sha256": second["sha256"], "allocation_id": "second"})
+        mapping = self.profile["mappings"]["US100"]
+        mapping["archive_digest"] = "a" * 64
+        mapping["portfolio_feeds"] = {second["sha256"]: {**mapping, "portfolio_sha": second["sha256"]}}
+        adapter = self.runner.registry.signal_adapter(BUNDLED_SHA256)
+        weekly = WeeklyClose.from_config({"source_timezone": "Europe/Helsinki", "weekly_close": {"time": "23:50"}})
+        adapter = replace(adapter, weekly_close=weekly, plan={**adapter.plan, "run_ids": [], "weights": []})
+        stamp = pd.Timestamp("2026-12-18T18:04Z")
+        bars = pd.DataFrame([[100, 100, 100, 100, 10, 0, 1]] * 3, columns=BAR_FIELDS,
+                            index=pd.date_range(end=stamp - pd.Timedelta(minutes=1), periods=3, freq="min"))
+        with (patch.object(self.runner.registry, "signal_adapter", return_value=adapter),
+              patch.object(self.runner, "_market", return_value=(Instrument(), {"bid": 100, "ask": 100})) as market,
+              patch.object(self.runner, "_completed", return_value=bars) as candles,
+              patch("quant_engine.connected_portfolio.prepare_live_bars", wraps=prepare_live_bars) as prepare):
+            fractions, _, _ = self.runner._calculate_many("a", mapping, allocations, stamp, stamp, self.reader)
+            self.assertEqual(fractions, {"allocation": 1., "second": 1.})
+            market.assert_called_with(mapping, self.reader, reductions_only=False)
+            cutoff = pd.Timestamp("2026-12-18T21:20Z")
+            fractions, _, _ = self.runner._calculate_many("a", mapping, allocations, cutoff, cutoff, self.reader)
+            self.assertEqual(fractions, {"allocation": 0., "second": 0.})
+            market.assert_called_with(mapping, self.reader, reductions_only=True)
+        candles.assert_called_once()
+        prepare.assert_called_once()
 
     def test_minimum_lot_uses_exact_partial_close_when_another_ticket_allows_it(self):
         older = {"ticket": "12", "volume": 0.15, "type": 0}
@@ -228,6 +303,21 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.reader.trade.side_effect = None
         self.assertEqual(reduced["ticket"], "801")
         fill(reduced, "803", "0.05", False, profit=50, commission=-2)
+
+        self.snapshot["positions"][0].update(profit=-13, swap=-1)
+        self.runner.observe_performance(self.profile, self.snapshot, lambda: self.reader)
+        binding = sample_binding(self.profile)
+        with self.runner.storage.connect() as db:
+            stats = performance(db, "a", "allocation", binding, history=True)
+        self.assertEqual((stats["net_target"], stats["net_profit"], stats["equity"]), (0.76, 34, 5034))
+        self.assertEqual([point["net_target"] for point in stats["signals"]], [0.5, 1, 0.76])
+        close = self.snapshot["deals"][-1]
+        broker_exit = {**close, "magic": 0, "order": "different-order"}
+        unrelated = {**broker_exit, "position_id": "different-position"}
+        attribute_deals(self.runner.storage, self.profile, [broker_exit, unrelated])
+        self.assertEqual(broker_exit["portfolio_allocations"][0]["lots"], -0.05)
+        self.assertNotIn("portfolio_allocations", unrelated)
+        self.snapshot["positions"][0].update(profit=0, swap=0)
         self.assertEqual(reduced["expected_volume"], "0.25")
 
         remaining = send(0.76, "DONE", "804", "0.07", "close")
@@ -241,6 +331,15 @@ class ConnectedPortfolioTests(unittest.TestCase):
         reversal = send(-0.4, "DONE", "807", "0.20", "sell")
         fill(reversal, "807", "0.20", True)
         self.assertEqual(self.reader.trade.call_count, 7)
+
+        # The first shared snapshot can arrive after these old fills leave the broker's recent window.
+        with self.runner.storage.connect(write=True) as db:
+            load_net_book(db, self.profile, {**self.snapshot, "deals": []}, [], {"801": "allocation"},
+                          {"allocation": Decimal(48)}, Decimal(1))
+        archive_exit = {**broker_exit}
+        archive_exit.pop("portfolio_allocations")
+        attribute_deals(self.runner.storage, self.profile, [archive_exit])
+        self.assertEqual(archive_exit["portfolio_allocations"][0]["allocation_id"], "allocation")
 
     def test_publishing_archive_creates_a_new_file_in_the_feed_directory(self):
         with TemporaryDirectory() as directory:
@@ -322,6 +421,10 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.addCleanup(self.runner.close)
         _, stats = cycle(long, "DONE", "buy", "902", "0.15")
         self.assertEqual(Decimal(stats["allocations"]["allocation"]["held_lots"]), Decimal("0.45"))
+        archive_fill = dict(deals[0])
+        attribute_deals(self.runner.storage, self.profile, [archive_fill])
+        self.assertEqual([(row["allocation_id"], row["lots"]) for row in archive_fill["portfolio_allocations"]],
+                         [("allocation", 0.25)])
         cycle({"allocation": 0.625, "other": -0.16}, "DONE", "close", "903", "0.10")
         short = {"allocation": 0.25, "other": -0.48}
         cycle(short, "DONE", "close", "904", "0.15")
@@ -354,6 +457,12 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.assertEqual(Decimal(result["allocations"]["allocation"]["held_lots"]), Decimal("0.40"))
         self.assertEqual(Decimal(result["allocations"]["other"]["held_lots"]), Decimal("-0.40"))
         self.reader.trade.assert_not_called()
+        self.reader.instrument.return_value = {"quote": {"ask": 10100, "current": True}}
+        self.runner.observe_performance(self.profile, self.snapshot, lambda: self.reader)
+        with self.runner.storage.connect() as db:
+            long = performance(db, "a", "allocation", sample_binding(self.profile))
+            short = performance(db, "a", "other", sample_binding(self.profile))
+        self.assertEqual((long["net_profit"], short["net_profit"]), (40, -40))
 
     def test_shared_signal_cannot_open_against_another_members_broker_position(self):
         other = self.runner.registry.register(BUNDLED_PATH.read_bytes() + b"\n# Shared ownership fixture\n")
@@ -422,3 +531,10 @@ class ConnectedPortfolioTests(unittest.TestCase):
         reader.history_m1.return_value = bars.iloc[-40:-1]
         with self.assertRaisesRegex(TradeBlocked, "latest completed"):
             LiveFeed(bars.iloc[:-10]).completed(reader, stamp, bars.index[0])
+        fresh = LiveFeed(bars.iloc[:-10])
+        reader.history_m1.return_value = bars.iloc[-40:].drop(bars.index[-5])
+        with self.assertRaisesRegex(TradeBlocked, "missing within the reviewed execution window"):
+            fresh.completed(reader, stamp, bars.index[0])
+        self.assertIsNone(fresh.tail)
+        reader.history_m1.return_value = bars.iloc[-40:]
+        self.assertTrue(fresh.completed(reader, stamp, bars.index[0]).equals(bars))

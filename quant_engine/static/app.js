@@ -6,7 +6,8 @@ const number = (value, digits = 2) => new Intl.NumberFormat("en-US", {
 }).format(value);
 const money = (value) => number(value) + " USD";
 const percent = (value) => number(value) + "%";
-const utc = (stamp) => stamp ? stamp.slice(0, 16).replace("T", " ") : "—";
+const DISPLAY_ZONE = "GMT+7";
+const DISPLAY_OFFSET_MS = 7 * 60 * 60 * 1000;
 const accountSelect = byId("account");
 const state = {
   account: null, accounts: [], profiles: [], portfolios: [], page: "overview", selected: null, replay: null,
@@ -24,6 +25,27 @@ const ORDER_TYPES = {
   6: "Buy Stop Limit", 7: "Sell Stop Limit", 8: "Close By",
 };
 
+function displayIso(stamp) {
+  const instant = typeof stamp === "string" ? stamp.replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T") : stamp;
+  const shifted = new Date(new Date(instant ?? NaN).getTime() + DISPLAY_OFFSET_MS);
+  return Number.isFinite(shifted.getTime()) ? shifted.toISOString() : null;
+}
+
+function gmt7(stamp, seconds = false) {
+  return displayIso(stamp)?.slice(0, seconds ? 19 : 16).replace("T", " ") ?? "—";
+}
+
+function displayTimeToUtc(value) {
+  const stamp = new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : value + "+07:00");
+  if (!Number.isFinite(stamp.getTime())) throw new Error("Enter a valid date and time in GMT+7.");
+  return stamp.toISOString();
+}
+
+function displayMessage(message) {
+  return String(message ?? "").replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})(?: UTC\b)?/g,
+    (stamp) => `${gmt7(stamp.replace(/ UTC$/, "").replace(" ", "T"), true)} ${DISPLAY_ZONE}`);
+}
+
 function mt5Money(value, currency) {
   return Number.isFinite(value) ? [number(value), currency].filter(Boolean).join(" ") : "—";
 }
@@ -32,10 +54,10 @@ function mt5Number(value, digits = 2) {
   return Number.isFinite(value) ? number(value, digits) : "—";
 }
 
-function mt5Time(seconds, milliseconds) {
+function mt5Time(seconds, milliseconds, full = false) {
   const timestamp = Number(milliseconds) > 0 ? Number(milliseconds) : Number(seconds) * 1000;
   return Number.isFinite(timestamp) && timestamp > 0 && timestamp <= 8640000000000000
-    ? utc(new Date(timestamp).toISOString()) : "—";
+    ? new Date(timestamp).toISOString().slice(0, full ? 19 : 16).replace("T", " ") : "—";
 }
 
 function mt5Type(value, labels) {
@@ -75,7 +97,7 @@ function element(tag, text, className) {
 
 function status(message, error = false) {
   const area = byId("status");
-  area.textContent = message;
+  area.textContent = displayMessage(message);
   area.classList.toggle("error", error);
   area.hidden = !message;
 }
@@ -91,7 +113,7 @@ async function api(path, { data, file, headers = {} } = {}) {
   }
   const response = await fetch(path, init);
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error || "No data received.");
+  if (!response.ok) throw new Error(displayMessage(body.error || "No data received."));
   return body;
 }
 
@@ -267,7 +289,7 @@ function displaySnapshot(view) {
 
 function showLiveSource(target, view = {}, display = false) {
   const lastStamp = view.snapshot?.account?.observed_at;
-  const observed = lastStamp ? utc(lastStamp) + " UTC" : "";
+  const observed = lastStamp ? `${gmt7(lastStamp)} ${DISPLAY_ZONE}` : "";
   const stale = lastStamp && Date.now() - Date.parse(lastStamp) >= (display ? DISPLAY_MAX_AGE_MS : LIVE_STALE_MS);
   const monitorStatus = view.connectionStatus;
   const unhealthy = monitorStatus && !["ok", "on_demand"].includes(monitorStatus);
@@ -351,10 +373,10 @@ function liveOverview(profile, view) {
   const orderRows = (orders ?? []).map((row) => [
     row.ticket ?? "—", row.symbol || "—", mt5Type(row.type, ORDER_TYPES),
     mt5Number(row.volume_current ?? row.volume_initial), mt5Number(row.price_open, 5),
-    mt5Time(row.time_setup, row.time_setup_msc),
+    gmt7(row.time_setup_utc, true),
   ]);
   byId("live-orders").replaceChildren(table(
-    ["Ticket", "Symbol", "Order Type", "Lots Remaining", "Order Price", "MT5 Time"], orderRows,
+    ["Ticket", "Symbol", "Order Type", "Lots Remaining", "Order Price", "Time (GMT+7)"], orderRows,
     orders ? "No pending orders." : "Pending orders are unavailable.",
   ));
 }
@@ -399,7 +421,7 @@ function liveFills(view) {
   const snapshot = displaySnapshot(view);
   const account = snapshot?.account;
   byId("fill-heading").textContent = "MT5 Trade History";
-  byId("fill-time-source").textContent = "MT5";
+  byId("fill-time-source").textContent = "MT5 · GMT+7";
   const banner = byId("fill-source");
   banner.hidden = false;
   byId("live-fill-filters").hidden = false;
@@ -407,10 +429,9 @@ function liveFills(view) {
   const archiveAge = Date.now() - Date.parse(view.tradeArchive?.history_to_utc);
   const archive = archiveAge >= 0 && archiveAge < DISPLAY_MAX_AGE_MS ? view.tradeArchive : null;
   const history = archive ?? snapshot;
-  if (history?.history_from_utc && history?.history_to_utc) {
-    banner.textContent += (archive ? " · Full account history since " : " · Recent deals since ") +
-      utc(history.history_from_utc) + " UTC";
-  }
+  const since = archive ? archive.deals.at(-1)?.time_utc : history?.history_from_utc;
+  if (history?.history_to_utc) banner.textContent += (archive ? " · Full account history" : " · Recent deals") +
+    (since ? ` since ${gmt7(since)} ${DISPLAY_ZONE}` : "");
   const query = byId("live-fill-search").value.trim().toLocaleLowerCase("en-US");
   const side = byId("live-fill-side").value;
   const from = byId("live-fill-start").value;
@@ -429,14 +450,14 @@ function liveFills(view) {
   view.fillFilter = filter;
   const start = view.fillPage * pageSize;
   const rows = deals.slice(start, start + pageSize).map((row) => [
-    mt5Time(row.time, row.time_msc), row.ticket ?? "—", row.symbol || "—",
+    mt5Time(row.time, row.time_msc, true), gmt7(row.time_utc, true), row.ticket ?? "—", row.symbol || "—",
     mt5Type(row.type, { ...BUY_SELL, 2: "Balance Adjustment", 3: "Credit", 4: "Fee", 7: "Commission" }),
     mt5Number(row.volume), mt5Number(row.price, 5), mt5Money(row.profit, account?.currency),
     mt5Money(row.commission, account?.currency), mt5Money(row.swap, account?.currency), mt5Money(row.fee, account?.currency),
     dealPortfolio(row),
   ]);
   byId("fill-list").replaceChildren(table(
-    ["MT5 Time", "Ticket", "Symbol", "Type", "Lot", "Fill Price", "P&L", "Commission", "Swap", "Other Fees", "Portfolio"], rows,
+    ["MT5 Time", "GMT+7", "Ticket", "Symbol", "Type", "Lot", "Fill Price", "P&L", "Commission", "Swap", "Other Fees", "Portfolio"], rows,
     history?.deals ? "No trades match the filters." : "Trade history is unavailable.",
   ));
   const navigation = byId("live-fill-navigation");
@@ -449,7 +470,13 @@ function liveFills(view) {
 }
 
 function dealPortfolio(row) {
-  return row.verified_portfolio_id || "Unassigned";
+  const allocations = row.portfolio_allocations ?? [];
+  if (!allocations.length) return row.verified_portfolio_id || "Unassigned";
+  return allocations.map(({ portfolio_id, sha256, allocation_id, lots }) => {
+    const name = portfolio_id || sha256?.slice(0, 12) || allocation_id;
+    const volume = new Intl.NumberFormat("en-US", { maximumFractionDigits: 10 }).format(Math.abs(lots));
+    return `${name} (${volume} lot)`;
+  }).join(" · ");
 }
 
 function liveRisk(view) {
@@ -481,8 +508,8 @@ function liveRisk(view) {
     ["FTMO Maximum Loss Floor", mt5Money(risk?.ftmo_equity_floors?.ftmo_maximum_floor, currency)],
     ["Broker Reconciliation", view.snapshot?.reconciliation?.reason ?? "Pending"],
   ]);
-  byId("live-risk-readiness").textContent = [risk?.reason, ...(readiness?.blockers ?? []).map((blocker) => blocker.message)]
-    .filter(Boolean).join(" · ") || "Waiting for MT5 risk data.";
+  byId("live-risk-readiness").textContent = displayMessage([risk?.reason, ...(readiness?.blockers ?? []).map((blocker) => blocker.message)]
+    .filter(Boolean).join(" · ")) || "Waiting for MT5 risk data.";
   const form = byId("global-risk-form");
   form.hidden = !state.globalRisk;
   if (state.globalRisk && form.dataset.revision !== String(state.globalRisk.revision)) {
@@ -497,7 +524,7 @@ function equityCharts(equityId, drawdownId, history, currency = "USD") {
   drawChart(byId(drawdownId), history, "drawdown", percent, "#a73b39");
 }
 
-function drawChart(canvas, history, key, format, color, unit = "") {
+function drawChart(canvas, history, key, format, color, unit = "", { timeScale = false, stepped = false } = {}) {
   const points = history.filter((point) => Number.isFinite(point[key]));
   const caption = canvas.previousElementSibling;
   canvas.hidden = caption.hidden = !points.length;
@@ -521,7 +548,9 @@ function drawChart(canvas, history, key, format, color, unit = "") {
   const end = width - Math.ceil(labelWidth) - 14;
   const plotHeight = height - 48;
   const y = (value) => 12 + (maximum - value) / (maximum - minimum) * plotHeight;
-  const x = (index) => 8 + (end - 8) * (values.length === 1 ? 0.5 : index / (values.length - 1));
+  const offsets = points.map((point, index) => timeScale ? Date.parse(point.open_utc) : index);
+  const span = offsets.at(-1) - offsets[0];
+  const x = (index) => 8 + (end - 8) * (span ? (offsets[index] - offsets[0]) / span : 0.5);
   context.fillStyle = "#52676c";
   for (const value of ticks) {
     context.strokeStyle = "#e2ebe8";
@@ -536,7 +565,10 @@ function drawChart(canvas, history, key, format, color, unit = "") {
   context.beginPath();
   values.forEach((value, index) => {
     if (index === 0) context.moveTo(x(index), y(value));
-    else context.lineTo(x(index), y(value));
+    else {
+      if (stepped) context.lineTo(x(index), y(values[index - 1]));
+      context.lineTo(x(index), y(value));
+    }
   });
   context.stroke();
   context.fillStyle = color;
@@ -544,10 +576,10 @@ function drawChart(canvas, history, key, format, color, unit = "") {
   context.arc(x(values.length - 1), y(values[values.length - 1]), 4, 0, Math.PI * 2);
   context.fill();
   context.fillStyle = "#52676c";
-  context.fillText(utc(points[0].open_utc), 8, height - 12);
+  context.fillText(gmt7(points[0].open_utc), 8, height - 12);
   if (values.length > 1 && width > 320) {
     context.textAlign = "right";
-    context.fillText(utc(points.at(-1).open_utc) + " UTC", end, height - 12);
+    context.fillText(`${gmt7(points.at(-1).open_utc)} ${DISPLAY_ZONE}`, end, height - 12);
   }
   const valueLabel = element("strong");
   const timeLabel = element("span", undefined, "muted");
@@ -557,10 +589,12 @@ function drawChart(canvas, history, key, format, color, unit = "") {
   function showPoint(index) {
     selected = Math.max(0, Math.min(last, index));
     valueLabel.textContent = [format(values[selected]), unit].filter(Boolean).join(" ");
-    timeLabel.textContent = utc(points[selected].open_utc) + " UTC";
+    timeLabel.textContent = `${gmt7(points[selected].open_utc)} ${DISPLAY_ZONE}`;
   }
   function showPointer(event) {
-    showPoint(Math.round((event.offsetX - 8) / (end - 8) * last));
+    const nearest = offsets.reduce((best, _, index) =>
+      Math.abs(event.offsetX - x(index)) < Math.abs(event.offsetX - x(best)) ? index : best, 0);
+    showPoint(nearest);
   }
   canvas.onpointermove = showPointer;
   canvas.onpointerdown = showPointer;
@@ -583,7 +617,7 @@ function overview() {
   byId("account-title").textContent = account.name;
   const activePortfolios = (runtime.strategy_portfolios ?? []).map((portfolio) => portfolio.portfolio_id);
   byId("market-state").textContent = account.symbol + " · " +
-    (runtime.open_utc ? utc(runtime.open_utc) + " UTC · Sample Data · Signal Portfolios " +
+    (runtime.open_utc ? `${gmt7(runtime.open_utc)} ${DISPLAY_ZONE} · Sample Data · Signal Portfolios ` +
       (activePortfolios.join(", ") || "None")
       : "Sample Data · Not Started");
   metrics(byId("overview-metrics"), [
@@ -872,7 +906,7 @@ function updateMonitorBeat(target, heartbeat) {
     stopped: "Stopped", starting: "Waiting for first check", not_configured: "Setup required",
   }[heartbeat?.status] ?? "Unavailable";
   const checked = heartbeat?.checked_at;
-  target.textContent = "MT5 monitor: " + label + (checked ? " / " + checked.slice(11, 19) + " UTC" : "");
+  target.textContent = "MT5 monitor: " + label + (checked ? ` / ${gmt7(checked, true).slice(11)} ${DISPLAY_ZONE}` : "");
   target.dataset.status = heartbeat?.status ?? "unknown";
 }
 
@@ -920,12 +954,12 @@ function ftmoAccountForm(account, onSave) {
   const windows = element("textarea");
   windows.name = "execution_windows_utc";
   windows.rows = 3;
-  windows.placeholder = "Start UTC and end UTC on each line (ISO timestamps ending in Z)";
+  windows.placeholder = "Start and end in GMT+7 on each line, e.g. 2026-12-23T08:30 2026-12-23T19:00";
   windows.value = (account.program_terms?.execution_windows_utc ?? [])
-    .map((window) => window.map((value) => value.replace("+00:00", "Z")).join(" ")).join("\n");
+    .map((window) => window.map((value) => displayIso(value)?.replace("Z", "+07:00") ?? value).join(" ")).join("\n");
   for (const [name, input] of [["Account stage", stage], [`Original capital (${account.currency})`, capital],
     ["FTMO Client Area reference", reference], ["Reviewed trading calendar reference", calendar],
-    ["Allowed US100 execution windows · UTC", windows]]) {
+    ["Allowed US100 execution windows · GMT+7", windows]]) {
     const label = element("label", name);
     label.append(input);
     form.append(label);
@@ -942,6 +976,13 @@ function ftmoAccountForm(account, onSave) {
     try {
       const data = { ...Object.fromEntries(new FormData(form)), currency: account.currency, revision: account.revision,
         attested: true };
+      if (data.execution_windows_utc.trim()) {
+        data.execution_windows_utc = data.execution_windows_utc.trim().split(/\r?\n/).map((line) => {
+          const times = line.trim().split(/\s+/);
+          if (times.length !== 2) throw new Error("Enter a start and end time on each line.");
+          return times.map(displayTimeToUtc).join(" ");
+        }).join("\n");
+      }
       onSave(await api(mt5ProfilePath(account) + "/ftmo-account", { data }));
     } catch (error) {
       feedback.textContent = error.message;
@@ -1014,32 +1055,42 @@ function liveArchiveForm(account, portfolio, onAccountSaved) {
   const submit = element("button", "Verify and Attach", "secondary");
   submit.type = "submit";
   form.append(submit);
+  const reuse = element("button", "Verify and Reuse Saved Archive", "secondary");
+  reuse.type = "button";
+  reuse.hidden = !(mapping?.feed_verified && mapping.archive_digest);
   const start = portfolio.metadata?.RESEARCH_ENVIRONMENT?.boundaries_utc?.data_start;
-  const note = element("p", start ? "Archive start " + start : "Use the full history specified by this portfolio.", "muted");
+  const note = element("p", portfolioFeed?.feed_verified ? "A verified M1 archive is attached to this revision." :
+    start ? `Archive start ${gmt7(start)} ${DISPLAY_ZONE}` : "Use the full history specified by this portfolio.", "muted");
   note.setAttribute("role", "status");
-  section.append(form, note);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    submit.disabled = true;
+  section.append(reuse, form, note);
+  async function verify(attachment) {
+    submit.disabled = reuse.disabled = true;
     note.textContent = "Checking historical coverage, contract specifications and broker M1 overlap…";
     try {
-      const updated = await api(mt5ProfilePath(account) + "/live-feed", {
-        file: archive.files[0],
-        headers: { "X-Profile-Revision": String(account.revision), "X-Portfolio-Revision": portfolio.sha256,
-          "X-Feed-Reference": encodeURIComponent(reference.value.trim()) },
-      });
+      const updated = await attachment();
       onAccountSaved(updated, "The verified M1 archive was attached.");
     } catch (error) {
       note.textContent = error.message;
     } finally {
-      submit.disabled = false;
+      submit.disabled = reuse.disabled = false;
     }
+  }
+  reuse.addEventListener("click", () => verify(() => api(mt5ProfilePath(account) + "/reuse-live-feed", {
+    data: { revision: account.revision, sha256: portfolio.sha256 },
+  })));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    verify(() => api(mt5ProfilePath(account) + "/live-feed", {
+      file: archive.files[0],
+      headers: { "X-Profile-Revision": String(account.revision), "X-Portfolio-Revision": portfolio.sha256,
+        "X-Feed-Reference": encodeURIComponent(reference.value.trim()) },
+    }));
   });
   return section;
 }
 
 function renderPortfolioBlockers(target, runtime) {
-  const messages = (runtime?.blockers ?? []).map((blocker) => element("li", blocker.message));
+  const messages = (runtime?.blockers ?? []).map((blocker) => element("li", displayMessage(blocker.message)));
   const member = target.dataset.allocationId;
   const sizing = runtime?.allocations?.[member] ?? (member && runtime?.allocation_id === member ? runtime : null);
   if (sizing) {
@@ -1200,6 +1251,10 @@ function portfolioAllocationRow(entry, portfolio, validationReturn, fullHistoryD
   );
   if (allocation) {
     figures.append(element("small", "Est. Max Drawdown · " + projectedDrawdown(amount, fullHistoryDrawdown, currency)));
+    const summary = element("div", undefined, "portfolio-live-figures");
+    summary.dataset.performancePortfolio = portfolio.sha256;
+    portfolioPerformanceFigures(summary, allocation.performance, currency);
+    figures.append(summary);
   }
   const toggle = allocationSwitch(account, allocation?.enabled);
   toggle.disabled = !mt5 && !portfolio.executable && !allocation?.enabled;
@@ -1228,11 +1283,121 @@ function portfolioAllocationRow(entry, portfolio, validationReturn, fullHistoryD
   return row;
 }
 
+function portfolioPerformanceFigures(target, stats, currency) {
+  const targetValue = Number.isFinite(stats?.net_target) ? percent(100 * stats.net_target) : "Unavailable";
+  const profit = Number.isFinite(stats?.net_profit) ? mt5Money(stats.net_profit, currency) : "Unavailable";
+  const signalTime = stats?.signal_at ? ` · ${gmt7(stats.signal_at)} ${DISPLAY_ZONE}` : "";
+  const profitTime = stats?.profit_at ? ` · ${gmt7(stats.profit_at)} ${DISPLAY_ZONE}` : "";
+  target.replaceChildren(element("small", `Latest Net Target ${targetValue}${signalTime}`),
+    element("small", `Net Profit ${profit}${profitTime}`));
+}
+
+function portfolioProfitTotals(target, portfolio, accounts) {
+  const totals = new Map();
+  for (const { account, mt5 } of accounts) {
+    const allocation = allocationFor(account, portfolio);
+    if (!allocation) continue;
+    const currency = account.currency ?? "USD";
+    const group = `${mt5}:${currency}`;
+    const total = totals.get(group) ?? { currency, mt5, count: 0, reported: 0, profit: 0 };
+    total.count += 1;
+    if (Number.isFinite(allocation.performance?.net_profit)) {
+      total.profit += allocation.performance.net_profit;
+      total.reported += 1;
+    }
+    totals.set(group, total);
+  }
+  target.replaceChildren(...Array.from(totals.values()).filter((total) => total.count > 1).map((total) => {
+    const label = total.mt5 ? "MT5 Net Profit" : "Simulation Net Profit";
+    const amount = total.reported === total.count ? mt5Money(total.profit, total.currency) : "Awaiting account data";
+    return element("strong", `${label} · ${amount}`);
+  }));
+  target.hidden = !target.childElementCount;
+}
+
+function portfolioPerformancePanel(portfolio) {
+  const section = element("section", undefined, "portfolio-performance");
+  const chooser = element("label", "Performance account");
+  const select = element("select");
+  chooser.append(select);
+  const figures = element("div", undefined, "portfolio-live-figures");
+  const message = element("p", "Loading portfolio history…", "muted");
+  const grid = element("div", undefined, "chart-grid portfolio-chart-grid");
+  const charts = ["Net Target", "Price", "Equity Curve"].map((title) => {
+    const chart = element("article", undefined, "panel");
+    const heading = element("h4", title);
+    const canvas = element("canvas");
+    canvas.hidden = true;
+    canvas.setAttribute("aria-label", title + " history");
+    canvas.setAttribute("role", "img");
+    canvas.tabIndex = 0;
+    const empty = element("p", "No samples yet.", "muted");
+    chart.append(heading, empty, element("p", undefined, "chart-value"), canvas);
+    grid.append(chart);
+    return { canvas, empty, heading };
+  });
+  section.append(element("h3", "Portfolio Performance"), chooser, figures, message, grid);
+  chooser.hidden = figures.hidden = grid.hidden = true;
+  let accounts = [], signature, pending = false;
+  function show() {
+    const account = accounts.find((item) => item.id === select.value);
+    grid.hidden = figures.hidden = !account;
+    if (!account) return;
+    portfolioPerformanceFigures(figures, account, account.currency);
+    charts[1].heading.textContent = `${account.symbol} Price at Signal`;
+    const options = { timeScale: true };
+    const datasets = [
+      [account.signals, "net_target", (value) => percent(value * 100), "#087661", "", { ...options, stepped: true }],
+      [account.signals, "price", number, "#3567a0", "", options],
+      [account.equity_history, "equity", number, "#087661", account.currency, options],
+    ];
+    charts.forEach(({ canvas, empty }, index) => {
+      drawChart(canvas, ...datasets[index]);
+      empty.hidden = !canvas.hidden;
+    });
+  }
+  select.addEventListener("change", show);
+  async function refresh() {
+    if (pending) return;
+    pending = true;
+    try {
+      const result = await api(`/api/portfolios/${portfolio.sha256}/performance`);
+      if (!section.isConnected) return;
+      const received = JSON.stringify(result.accounts);
+      if (received !== signature) {
+        const previous = select.value || accountSelect.value.replace(/^mt5:/, "");
+        accounts = result.accounts;
+        select.replaceChildren(...accounts.map((item) => new Option(item.name, item.id)));
+        if (accounts.some((item) => item.id === previous)) select.value = previous;
+        signature = received;
+        show();
+      }
+      chooser.hidden = !accounts.length;
+      message.hidden = !!accounts.length;
+      message.textContent = "Allocate this portfolio to an account to view its performance.";
+    } catch (error) {
+      message.hidden = false;
+      message.textContent = error.message;
+    } finally {
+      pending = false;
+    }
+  }
+  section.refreshPerformance = refresh;
+  return section;
+}
+
+function portfolioRevision(portfolio) {
+  const revision = element("small", `Revision ${portfolio.sha256.slice(0, 12)}`, "portfolio-revision");
+  revision.title = portfolio.sha256;
+  return revision;
+}
+
 function portfolioDetail(portfolio) {
   const panel = byId("portfolio-detail");
   const metadata = portfolio.metadata;
   panel.hidden = false;
-  const heading = element("h2", portfolio.portfolio_id);
+  const heading = element("div");
+  heading.append(element("h2", portfolio.portfolio_id), portfolioRevision(portfolio));
   const editors = element("div", undefined, "portfolio-allocation-editors");
   const accounts = portfolioAccounts();
   editors.append(...accounts.map((entry) => portfolioAllocationEditor(entry, portfolio)));
@@ -1253,7 +1418,8 @@ function portfolioDetail(portfolio) {
   });
   const header = element("div", undefined, "panel-heading");
   header.append(heading, close);
-  panel.replaceChildren(header, element("p", verified, "muted"),
+  const performance = portfolioPerformancePanel(portfolio);
+  panel.replaceChildren(header, element("p", verified, "muted"), performance,
     element("h3", "Account Allocations"), editors,
     element("h3", "Research Results"),
     table(["Period", "Sessions", "Return", "CAGR", "Maximum Drawdown", "Sharpe"], rows),
@@ -1262,12 +1428,14 @@ function portfolioDetail(portfolio) {
     zoomablePortfolioDiagram(diagram ?? portfolioTree(metadata.PORTFOLIO_TREE, metadata.EDGE_GRAPH?.nodes ?? {}, weights)),
   );
   if (!panel.open) panel.showModal();
+  performance.refreshPerformance();
 }
 
 function portfolioCard(item) {
   const card = element("article", undefined, "portfolio-card");
   card.dataset.portfolio = item.sha256;
-  const heading = element("h3", item.portfolio_id);
+  const heading = element("div");
+  heading.append(element("h3", item.portfolio_id), portfolioRevision(item));
   const metadata = item.metadata;
   const result = researchPeriods(metadata).find(([key]) => key === "continuous")?.[2];
   const validation = metadata.RESEARCH_RESULTS?.validation;
@@ -1281,6 +1449,9 @@ function portfolioCard(item) {
     portfolioDetail(item);
   });
   const accounts = portfolioAccounts();
+  const totals = element("div", undefined, "portfolio-live-figures");
+  totals.dataset.profitPortfolio = item.sha256;
+  portfolioProfitTotals(totals, item, accounts);
   const rows = element("ul", undefined, "portfolio-account-rows");
   rows.append(...accounts.map((entry) => portfolioAllocationRow(entry, item, validation?.return_pct, result?.max_drawdown_pct)));
   const remove = button("Delete Portfolio", async () => {
@@ -1297,7 +1468,7 @@ function portfolioCard(item) {
   remove.classList.add("danger");
   const actions = element("div", undefined, "portfolio-card-actions");
   actions.append(detail, remove);
-  card.append(heading, stats,
+  card.append(heading, totals, stats,
     accounts.length ? rows : element("p", "No accounts available.", "muted"),
     actions);
   card.addEventListener("click", (event) => {
@@ -1311,7 +1482,7 @@ function portfolioCard(item) {
   });
   card.tabIndex = 0;
   card.setAttribute("role", "button");
-  card.setAttribute("aria-label", "View Portfolio " + item.portfolio_id);
+  card.setAttribute("aria-label", `View Portfolio ${item.portfolio_id}, revision ${item.sha256.slice(0, 12)}`);
   return card;
 }
 
@@ -1379,7 +1550,7 @@ async function profiles() {
   const rows = list.map((profile) => [
     profile.name, profile.login, profile.server, profile.terminal_path, brokerMode(profile.broker_trade_mode),
     profile.last_check ? (profile.last_check.status === "verified" ? "Verified · " : "Connection Failed · ") +
-      utc(profile.last_check.checked_at) + " UTC" : "Not Checked",
+      `${gmt7(profile.last_check.checked_at)} ${DISPLAY_ZONE}` : "Not Checked",
     button("Open MT5 Dashboard", async () => {
       showPage("overview");
       await loadAccounts(profileValue(profile));
@@ -1392,23 +1563,26 @@ async function profiles() {
 
 function fills() {
   byId("fill-heading").textContent = "Simulated Fills";
-  byId("fill-time-source").textContent = "UTC";
+  byId("fill-time-source").textContent = DISPLAY_ZONE;
   byId("fill-source").hidden = true;
   byId("live-fill-navigation").hidden = true;
   byId("live-fill-filters").hidden = true;
   const rows = state.account.fills.map((fill) => {
-    const notes = element("details");
-    notes.append(element("summary", fill.contributions.length + " portfolios"));
-    for (const item of fill.contributions) {
-      const portfolio = state.portfolios.find((candidate) => candidate.sha256 === item.sha256);
-      notes.append(element("p", (portfolio?.portfolio_id || item.sha256.slice(0, 14)) +
-        " · Target Notional " + money(item.target_notional)));
+    const portfolios = element("div", dealPortfolio(fill));
+    if (fill.contributions?.length) {
+      const signals = element("details");
+      signals.append(element("summary", "Target notionals"));
+      for (const item of fill.contributions) {
+        const name = state.portfolios.find((portfolio) => portfolio.sha256 === item.sha256)?.portfolio_id;
+        signals.append(element("p", `${name || item.sha256.slice(0, 14)} · ${money(item.target_notional)}`));
+      }
+      portfolios.append(signals);
     }
-    return [utc(fill.open_utc), fill.leg, fill.lots > 0 ? "Buy" : "Sell", number(Math.abs(fill.lots)),
-      number(fill.price), money(fill.realized), money(fill.cost), notes];
+    return [gmt7(fill.open_utc), fill.leg, fill.lots > 0 ? "Buy" : "Sell", number(Math.abs(fill.lots)),
+      number(fill.price), money(fill.realized), money(fill.cost), portfolios];
   });
   byId("fill-list").replaceChildren(table(
-    ["Time", "Fill", "Side", "Lot", "Price", "Realized P&L", "Commission", "Contributions"], rows,
+    ["Time (GMT+7)", "Fill", "Side", "Lot", "Price", "Realized P&L", "Commission", "Portfolio"], rows,
   ));
 }
 
@@ -1439,7 +1613,7 @@ function replayResult() {
     ] : []),
     ...(archive ? [
       ["Data File", archive.filename],
-      ["Data Range (UTC)", utc(archive.start_utc) + " – " + utc(archive.end_utc)],
+      ["Data Range (GMT+7)", `${gmt7(archive.start_utc)} – ${gmt7(archive.end_utc)}`],
       ["Data Time Zone", archive.source_timezone],
     ] : []),
     ...(mt5_history ? [
@@ -1448,7 +1622,7 @@ function replayResult() {
       ["Candles Downloaded from MT5", number(mt5_history.downloaded_bars, 0)],
       ...(mt5_history.empty_ranges ? [["Ranges with No MT5 Candles", number(mt5_history.empty_ranges, 0)]] : []),
     ] : []),
-    ["Replay Range (UTC)", utc(summary.start_utc) + " – " + utc(summary.end_utc)],
+    ["Replay Range (GMT+7)", `${gmt7(summary.start_utc)} – ${gmt7(summary.end_utc)}`],
     ["M1 Bars Used", number(summary.bars, 0)], ["Starting Equity", money(summary.initial_equity)],
     ["Financing Cost", money(summary.financing)], ["Turnover", money(summary.turnover)],
   ]);
@@ -1486,11 +1660,11 @@ async function updateErrorLogs(action = "refresh") {
     viewingOlderErrors = action === "older";
     const profiles = new Map(state.profiles.map((profile) => [profile.id, profile.name]));
     const rows = errorLogEntries.map((row) => [
-      row.occurred_at.slice(0, 19).replace("T", " "), row.source,
-      profiles.get(row.profile_id) ?? row.profile_id ?? "—", row.symbol ?? "—", row.message,
+      gmt7(row.occurred_at, true), row.source,
+      profiles.get(row.profile_id) ?? row.profile_id ?? "—", row.symbol ?? "—", displayMessage(row.message),
     ]);
     byId("error-logs-list").replaceChildren(table(
-      ["Time (UTC)", "Source", "Account", "Symbol", "Message"], rows, "No errors recorded.",
+      ["Time (GMT+7)", "Source", "Account", "Symbol", "Message"], rows, "No errors recorded.",
     ));
     feedback.textContent = action === "clear" ? "Error log cleared."
       : rows.length ? `${rows.length} ${rows.length === 1 ? "entry" : "entries"}` : "";
@@ -1523,7 +1697,7 @@ async function loadUsage() {
 function renderUsage() {
   const data = usageData;
   if (!data) return;
-  const stamp = (value) => new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+  const stamp = (value) => `${gmt7(value, true)} ${DISPLAY_ZONE}`;
   const labels = new Map(data.accounts.map((account) => [account.key, `${account.name} (${account.login})`]));
   const keys = new Set([...labels.keys(), ...data.methods.map((row) => row.account)]);
   const name = (key) => labels.get(key) ?? (key ? "Previous MT5 account" : "Terminal probe (unassigned)");
@@ -1601,7 +1775,7 @@ function renderUsage() {
   byId("usage-chart").replaceChildren(...Array.from({ length: 25 }, (_, index) => {
     const hour = nowHour - (24 - index) * 3600;
     const { total, trade } = totals.get(hour) ?? { total: 0, trade: 0 };
-    const label = new Date(hour * 1000).toISOString().slice(11, 13);
+    const label = displayIso(hour * 1000).slice(11, 13);
     const bar = element("div", undefined, "usage-bar");
     const track = element("div", undefined, "usage-bar-track");
     const fill = element("div", undefined, "usage-bar-fill");
@@ -1709,9 +1883,7 @@ manualPortfolioForm.addEventListener("submit", (event) => {
 let blackouts;
 let editingBlackout = null;
 const blackoutForm = byId("blackout-form");
-const blackoutFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const blackoutTime = (stamp) => blackoutFormatter.format(new Date(stamp));
-byId("blackout-timezone").textContent = "(" + Intl.DateTimeFormat().resolvedOptions().timeZone + ")";
+byId("blackout-timezone").textContent = "(" + DISPLAY_ZONE + ")";
 
 function resetBlackoutForm() {
   editingBlackout = null;
@@ -1726,7 +1898,7 @@ function renderBlackouts(data) {
   mode.setAttribute("aria-checked", String(data.enabled));
   mode.textContent = data.enabled ? "Manual schedule on" : "Manual schedule off";
   byId("blackout-status").textContent = data.active_until
-    ? "Automated portfolio orders paused until " + blackoutTime(data.active_until) + "."
+    ? `Automated portfolio orders paused until ${gmt7(data.active_until)} ${DISPLAY_ZONE}.`
     : "No blackout is active.";
   const rows = data.events.map((entry) => {
     const event = new Date(entry.event_utc);
@@ -1737,7 +1909,7 @@ function renderBlackouts(data) {
     edit.addEventListener("click", () => {
       editingBlackout = entry.id;
       blackoutForm.elements.label.value = entry.label;
-      blackoutForm.elements.event.value = new Date(+event - event.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      blackoutForm.elements.event.value = displayIso(event).slice(0, 16);
       blackoutForm.elements.before_minutes.value = entry.before_minutes;
       blackoutForm.elements.after_minutes.value = entry.after_minutes;
       byId("blackout-save").textContent = "Save changes";
@@ -1750,10 +1922,10 @@ function renderBlackouts(data) {
       if (editingBlackout === entry.id) resetBlackoutForm();
     }));
     action.append(edit, remove);
-    return [entry.label || "Blackout", blackoutTime(event), blackoutTime(start), blackoutTime(end), action];
+    return [entry.label || "Blackout", gmt7(event), gmt7(start), gmt7(end), action];
   });
   byId("blackout-list").replaceChildren(table(
-    ["Event", "Event time", "Pause starts", "Pause ends", "Actions"], rows, "No blackout events.",
+    ["Event", "Event time (GMT+7)", "Pause starts (GMT+7)", "Pause ends (GMT+7)", "Actions"], rows, "No blackout events.",
   ));
 }
 
@@ -1768,7 +1940,7 @@ async function changeBlackouts(data) {
 bindForm("blackout-form", async (fields) => {
   await changeBlackouts({
     action: editingBlackout === null ? "add" : "edit", id: editingBlackout,
-    label: fields.label, event_utc: new Date(fields.event).toISOString(),
+    label: fields.label, event_utc: displayTimeToUtc(fields.event),
     before_minutes: Number(fields.before_minutes), after_minutes: Number(fields.after_minutes),
   });
   resetBlackoutForm();
@@ -1903,7 +2075,7 @@ bindForm("replay-form", async (data) => {
       }
       replay = await api("/api/replay/profile", { data: {
         ...replaySettings, profile_id: data.profile_id, symbol: data.symbol,
-        start_utc: new Date(data.start_local).toISOString(), end_utc: new Date(data.end_local).toISOString(),
+        start_utc: displayTimeToUtc(data.start_local), end_utc: displayTimeToUtc(data.end_local),
       } });
     } else {
       replay = await api("/api/replay/demo", { data: replaySettings });
@@ -1980,10 +2152,12 @@ setInterval(async () => {
     await loadBlackouts().catch(() => {});
     return;
   }
-  if (state.page === "portfolios" && state.profiles.length) {
+  if (state.page === "portfolios") {
+    document.querySelector("#portfolio-detail[open] .portfolio-performance")?.refreshPerformance();
     let observed;
     try {
-      const profiles = await api("/api/mt5/profiles");
+      const [profiles, accounts] = await Promise.all([api("/api/mt5/profiles"), api("/api/accounts")]);
+      state.accounts = keepCurrentAccounts(state.accounts, accounts);
       observed = new Map(profiles.map((profile) => [profile.id, profile]));
     } catch {
       observed = new Map();
@@ -1991,7 +2165,18 @@ setInterval(async () => {
     state.profiles = state.profiles.map((profile) => ({
       ...profile, monitor_heartbeat: observed.get(profile.id)?.monitor_heartbeat,
       portfolio_runtime: observed.get(profile.id)?.portfolio_runtime ?? profile.portfolio_runtime,
+      allocations: observed.get(profile.id)?.revision === profile.revision ? observed.get(profile.id).allocations : profile.allocations,
     }));
+    const entries = portfolioAccounts();
+    const accounts = new Map(entries.map(({ account }) => [account.id, account]));
+    for (const target of document.querySelectorAll("[data-performance-portfolio]")) {
+      const account = accounts.get(target.closest("[data-account-id]").dataset.accountId);
+      const allocation = account?.allocations?.find((row) => row.sha256 === target.dataset.performancePortfolio);
+      portfolioPerformanceFigures(target, allocation?.performance, account?.currency ?? "USD");
+    }
+    for (const target of document.querySelectorAll("[data-profit-portfolio]")) {
+      portfolioProfitTotals(target, { sha256: target.dataset.profitPortfolio }, entries);
+    }
     for (const target of document.querySelectorAll(".portfolio-monitor-beat")) {
       updateMonitorBeat(target, observed.get(target.dataset.profileId)?.monitor_heartbeat);
     }

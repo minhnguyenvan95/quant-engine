@@ -16,6 +16,7 @@ from .ledger import (
     external_fill, funding_units, internal_cross, minor_units,
 )
 from .market import utc_minute, validate_m1
+from .portfolio_performance import performance, record_equity, record_signals
 from .risk import RiskPolicy, RiskState, allowed_notional, check_risk
 from .signal_adapter import calculate_signal, history_fingerprint
 
@@ -199,14 +200,63 @@ class SimulationEngine:
                 "SELECT id, name, symbol, initial_equity, revision FROM simulation_accounts ORDER BY rowid"
             )}
             for row in connection.execute(
-                """SELECT a.account_id, a.sha256, a.seed_budget, a.enabled FROM allocations a
+                """SELECT a.account_id, a.sha256, a.seed_budget, a.enabled, i.allocation_id, i.funded_minor,
+                          i.realized_minor, i.virtual_lots, i.entry_price, s.runtime, s.instrument FROM allocations a
                    JOIN portfolios p ON p.sha256 = a.sha256
+                   JOIN simulation_accounts s ON s.id=a.account_id
+                   LEFT JOIN investment_accounts i ON i.account_id=a.account_id AND i.sha256=a.sha256
                    WHERE a.archived = 0 AND p.deleted_at IS NULL ORDER BY a.rowid"""
             ):
+                stats = self._portfolio_stats(connection, row)
                 accounts[row["account_id"]]["allocations"].append({
                     "sha256": row["sha256"], "seed_budget": row["seed_budget"], "enabled": bool(row["enabled"]),
+                    "performance": stats,
                 })
         return list(accounts.values())
+
+    @staticmethod
+    def _portfolio_stats(db, row, *, history=False):
+        account_id, allocation_id = row["account_id"], row["allocation_id"]
+        result = performance(db, account_id, allocation_id, "", history=history)
+        runtime = json.loads(row["runtime"])
+        investment = Investment(
+            row["funded_minor"] if row["funded_minor"] is not None else funding_units(row["seed_budget"]),
+            row["realized_minor"] or 0, decimal(row["virtual_lots"] or 0), decimal(row["entry_price"] or 0),
+        )
+        mark = decimal(runtime["mark"] or 1)
+        contract = decimal(json.loads(row["instrument"])["contract_size"])
+        nav = investment.nav(mark, contract)
+        result.update(net_profit=(nav - investment.funded) / 100, equity=nav / 100, profit_at=runtime["open_utc"])
+        signal = next((item for item in runtime.get("contributions", []) if item["sha256"] == row["sha256"]), None)
+        if signal and result["signal_at"] is None:
+            result.update(net_target=signal["net_target"], signal_at=runtime["open_utc"])
+        if history:
+            cutoff = db.execute("SELECT min(open_utc) FROM portfolio_samples WHERE account_id=? AND allocation_id=?"
+                                " AND binding='' AND net_target IS NOT NULL", (account_id, allocation_id)).fetchone()[0]
+            older = db.execute(
+                """SELECT s.open_utc, json_extract(s.snapshot, '$.mark') AS price,
+                          json_extract(c.value, '$.net_target') AS net_target
+                   FROM simulation_opens s, json_each(s.snapshot, '$.contributions') c
+                   WHERE s.account_id=? AND (? IS NULL OR s.open_utc < ?) AND json_extract(c.value, '$.sha256')=?
+                   ORDER BY s.open_utc DESC LIMIT 1000""", (account_id, cutoff, cutoff, row["sha256"]),
+            ).fetchall()
+            result["signals"] = [dict(point) for point in reversed(older)] + result["signals"]
+            if result["signals"] and result["signal_at"] is None:
+                last = result["signals"][-1]
+                result.update(net_target=last["net_target"], signal_at=last["open_utc"])
+        return result
+
+    def portfolio_performance(self, sha256):
+        with self.storage.connect() as db:
+            rows = db.execute(
+                """SELECT a.account_id, a.sha256, a.seed_budget, a.enabled, i.allocation_id, i.funded_minor,
+                          i.realized_minor, i.virtual_lots, i.entry_price, s.name, s.symbol, s.runtime, s.instrument
+                   FROM allocations a JOIN simulation_accounts s ON s.id=a.account_id
+                   LEFT JOIN investment_accounts i ON i.account_id=a.account_id AND i.sha256=a.sha256
+                   WHERE a.sha256=? AND a.archived=0 ORDER BY s.rowid""", (sha256,),
+            )
+            return [{"id": row["account_id"], "name": row["name"], "symbol": row["symbol"], "currency": "USD",
+                     "enabled": bool(row["enabled"]), **self._portfolio_stats(db, row, history=True)} for row in rows]
 
     def dashboard(self, account_id: str) -> dict:
         with self.storage.connect() as connection:
@@ -227,6 +277,12 @@ class SimulationEngine:
                 """SELECT open_utc, leg, fill FROM simulation_fills
                    WHERE account_id = ? ORDER BY open_utc DESC, leg DESC LIMIT 500""", (account_id,),
             ).fetchall()
+            members = {row["allocation_id"]: dict(row) for row in connection.execute(
+                """SELECT i.allocation_id, p.sha256, p.portfolio_id FROM investment_accounts i
+                   JOIN portfolios p ON p.sha256=i.sha256 WHERE i.account_id=?""", (account_id,),
+            )}
+            stats = {row["sha256"]: self._portfolio_stats(connection, {**dict(row), "account_id": account_id,
+                     "runtime": account["runtime"], "instrument": account["instrument"]}) for row in allocations}
         account["runtime"] = json.loads(account["runtime"])
         account["instrument"] = json.loads(account["instrument"])
         account["risk_policy"] = json.loads(account["risk_policy"])
@@ -246,9 +302,15 @@ class SimulationEngine:
         for row in account["allocations"]:
             row["effective_minor"] = budgets[row["sha256"]]
             row["deferred_minor"] = desired[row["sha256"]] - row["effective_minor"]
+            row["performance"] = stats[row["sha256"]]
         account["history"] = [json.loads(row["snapshot"]) for row in reversed(opens)]
         account["fills"] = [{"open_utc": row["open_utc"], "leg": row["leg"], **json.loads(row["fill"])}
                             for row in fills]
+        for fill in account["fills"]:
+            fill["portfolio_allocations"] = [
+                {"allocation_id": key, **members.get(key, {}), "lots": float(lots)}
+                for key, lots in fill.get("allocation_lots", {}).items() if decimal(lots)
+            ]
         return account
 
     def process_open(self, account_id: str, completed_m1: pd.DataFrame, as_of_open, mark: float) -> dict:
@@ -281,6 +343,12 @@ class SimulationEngine:
             result, fills = self._evaluate(
                 account, previous, allocations, investments, bars, stamp, mark, sequence, portfolio_ids,
             )
+            record_signals(connection, account_id, "", open_utc,
+                           {item["allocation_id"]: item["net_target"] for item in result["contributions"]}, mark)
+            contract = decimal(json.loads(account["instrument"])["contract_size"])
+            navs = {key: entry.nav(decimal(mark), contract) for key, entry in investments.items()}
+            record_equity(connection, account_id, "", open_utc,
+                          {key: ((nav - investments[key].funded) / 100, nav / 100) for key, nav in navs.items()})
             connection.execute(
                 "INSERT INTO simulation_opens VALUES (?, ?, ?)", (account_id, open_utc, encode(result)),
             )
