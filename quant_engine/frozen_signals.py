@@ -13,6 +13,7 @@ import trading_portfolio as alpha
 
 from .artifacts import BUNDLED_PATH, METADATA_KEYS, _metadata_literal, read_artifact
 from .market import utc_minute, validate_m1
+from .replay_session import weekend_flat_mask
 
 
 def _template(module):
@@ -107,11 +108,14 @@ class FrozenSignals:
     account_config: dict
     account_limits: dict
 
-    def replay(self, m1, *, initial_equity, close_at_end):
+    def replay(self, m1, *, initial_equity, close_at_end, history_end=None):
         bars, _ = alpha.tradable_bars(m1.loc[m1.index >= alpha.INCEPTION])
         if bars.empty:
             raise ValueError("No tradable M1 candles in the replay range")
         target, gross = alpha.plan_exposures(self.plan, _GraphRuntime(bars, self.edges), bars)
+        flat = weekend_flat_mask(bars.index, history_end=history_end)
+        target[flat] = 0.
+        gross[flat] = 0.
         config = {**self.account_config, "initial_equity": initial_equity}
         limits = alpha.Limits(**self.account_limits)
         market = alpha.market_inputs(bars, config)

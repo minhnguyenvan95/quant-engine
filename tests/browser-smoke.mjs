@@ -104,6 +104,22 @@ try {
   await until(() => evaluate("Boolean(document.querySelector('#fill-list tbody tr'))"));
   await evaluate("document.querySelector('[data-page=portfolios]').click()");
   assert.equal(await evaluate("document.querySelector('.account-select').hidden"), true);
+  await until(() => evaluate("document.querySelector('#manual-portfolio-result').textContent.includes('No target set')"));
+  assert.match(await evaluate("document.querySelector('#manual-portfolio-result').textContent"), /2,500\.00 USD/);
+  assert.equal(await evaluate("document.querySelector('#manual-portfolio-form button').textContent"), "Submit");
+  await evaluate(`(() => {
+    const form = document.querySelector('#manual-portfolio-form');
+    form.elements.net_target.value = '-0.4';
+    form.requestSubmit();
+  })()`);
+  await until(() => evaluate("document.querySelector('#manual-portfolio-result').textContent.includes('Short')"));
+  assert.match(await evaluate("document.querySelector('#manual-portfolio-result').textContent"), /-1,000\.00 USD/);
+  await evaluate(`(() => {
+    const form = document.querySelector('#manual-portfolio-form');
+    form.elements.net_target.value = '0';
+    form.requestSubmit();
+  })()`);
+  await until(() => evaluate("document.querySelector('#manual-portfolio-result').textContent.includes('Flat')"));
   await until(() => evaluate("document.querySelectorAll('.portfolio-account-row').length === 2"));
   const secondRow = `.portfolio-account-row[data-account-id="${second.id}"]`;
   assert.match(await evaluate(`document.querySelector(${JSON.stringify(secondRow)}).textContent`), /1,500\.00 USD/);
@@ -185,6 +201,21 @@ try {
     return Array.from(chart.querySelectorAll('.usage-bar-track, .usage-bar span'))
       .every((item) => item.getBoundingClientRect().bottom <= bounds.bottom);
   })()`), true);
+  const blockedOrder = await fetch(address + "/api/mt5/profiles/" + "a".repeat(32) + "/market-orders", {
+    method: "POST", headers: { "X-Quant-Engine": "1", "Content-Type": "application/json" },
+    body: JSON.stringify({ confirmed: false }),
+  });
+  assert.equal(blockedOrder.status, 400);
+  await evaluate("document.querySelector('[data-page=error-logs]').click()");
+  await until(() => evaluate("document.querySelector('#error-logs-list').textContent.includes('Manual MT5 order')"));
+  await evaluate(`(() => {
+    const confirm = window.confirm;
+    window.confirm = () => true;
+    document.querySelector('#error-logs-clear').click();
+    window.confirm = confirm;
+  })()`);
+  await until(() => evaluate("document.querySelector('#error-logs-list').textContent.includes('No errors recorded')"));
+  assert.equal(await evaluate("document.querySelector('#error-logs-clear').disabled"), true);
   await evaluate("document.querySelector('[data-page=risk]').click(); document.querySelector('#risk-form button').click()");
   await until(() => evaluate("document.querySelector('#status').textContent.includes('Risk limits saved')"));
   await evaluate("document.querySelector('[data-page=replay]').click()");

@@ -69,7 +69,8 @@ class MeasuredMT5:
                         break
             started = perf_counter_ns()
             try:
-                result = value(*args, **kwargs)
+                # The native MT5 trade methods distinguish an empty keyword dict from no keywords.
+                result = value(*args, **kwargs) if kwargs else value(*args)
             except Exception:
                 if name == TRADE_METHOD:
                     trace("event", second, "trade_failed")

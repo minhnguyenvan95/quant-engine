@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -14,6 +16,27 @@ from quant_engine.mt5_worker import _run_worker
 
 
 class MT5UsageTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec("MetaTrader5"), "MetaTrader5 native package is unavailable")
+    def test_native_order_check_preserves_positional_request(self):
+        script = """
+import MetaTrader5 as api
+from quant_engine.mt5_execution import portfolio_order_comment
+from quant_engine.mt5_usage import MeasuredMT5
+
+# The fresh process never initializes a terminal or sends an order.
+request = {"action": api.TRADE_ACTION_DEAL, "symbol": "US100.cash", "volume": 0.01, "type": api.ORDER_TYPE_BUY}
+direct_result = api.order_check(request)
+direct_error = api.last_error()
+measured = MeasuredMT5(api, trace=lambda *values: None)
+comment = portfolio_order_comment("a" * 32, ["test-allocation"])
+measured_result = measured.order_check({**request, "comment": comment})
+measured_error = api.last_error()
+assert direct_result is None and measured_result is None
+assert measured_error == direct_error, (measured_error, direct_error)
+"""
+        run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_real_call_wrappers_group_attempts_and_trade_results_by_account(self):
         now = datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)
         with TemporaryDirectory() as directory:

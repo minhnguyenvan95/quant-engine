@@ -5,8 +5,8 @@ import math
 
 import pandas as pd
 
-import trading_portfolio as alpha
-
+from .artifacts import BUNDLED_PATH
+from .frozen_signals import load_frozen_signals
 from .market import validate_m1
 
 
@@ -17,11 +17,13 @@ class SimulationResult:
 
 
 def simulate_history(bars: pd.DataFrame, initial_equity: float, *, close_at_end: bool = True,
-                     strategy=None) -> SimulationResult:
+                     strategy=None, history_end=None) -> SimulationResult:
     if not math.isfinite(initial_equity) or initial_equity <= 0:
         raise ValueError("Initial equity must be positive and finite")
-    replay = alpha.replay if strategy is None else strategy.replay
-    curve = replay(validate_m1(bars), initial_equity=initial_equity, close_at_end=close_at_end)
+    if strategy is None:
+        strategy = load_frozen_signals(BUNDLED_PATH.read_bytes())
+    curve = strategy.replay(validate_m1(bars), initial_equity=initial_equity, close_at_end=close_at_end,
+                            history_end=history_end)
     peak = curve.marked_equity.cummax().clip(lower=initial_equity)
     curve = curve.assign(drawdown=curve.equity / peak - 1)
     final_equity = float(curve.equity.iloc[-1])

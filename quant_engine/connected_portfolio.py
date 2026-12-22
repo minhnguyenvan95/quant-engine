@@ -11,13 +11,14 @@ from threading import Lock
 import pandas as pd
 
 from .connected_allocations import live_capital
+from .error_logs import ErrorLogs
 from .execution import Instrument
 from .ledger import ZERO, decimal, external_fill
 from .live_feed import LiveFeed, SYMBOL, contract_snapshot, portfolio_feed
 from .live_netting import NET_ALLOCATION, allocated_capital, load_net_book, net_targets
 from .live_readiness import reviewed_execution_window
 from .mt5_adapter import MT5Unavailable
-from .mt5_execution import MAGIC, TradeBlocked, _quantity
+from .mt5_execution import MAGIC, TradeBlocked, _quantity, opposite_signal_reason
 
 
 LOG = logging.getLogger(__name__)
@@ -103,6 +104,27 @@ def _fraction(value):
     return min(Decimal(1), max(Decimal(-1), value))
 
 
+def _record_signal_blocks(db, profile, stamp, blocks):
+    identity = profile["id"]
+    signal_at = stamp.isoformat()
+    recorded = {row["allocation_id"]: row["reason"] for row in db.execute(
+        "SELECT allocation_id, reason FROM live_portfolio_ignored_signals WHERE account_id=? AND signal_at=?",
+        (identity, signal_at),
+    )}
+    names = {row.get("allocation_id"): row.get("portfolio_id") for row in profile["allocations"]}
+    for allocation_id, reason in blocks.items():
+        if recorded.get(allocation_id) == reason:
+            continue
+        label = names.get(allocation_id) or allocation_id
+        ErrorLogs.insert(db, "Portfolio signal", f"{label} · {signal_at} · {reason}",
+                         profile_id=identity, symbol=SYMBOL)
+        db.execute(
+            """INSERT INTO live_portfolio_ignored_signals VALUES (?, ?, ?, ?)
+               ON CONFLICT(account_id,allocation_id) DO UPDATE SET signal_at=excluded.signal_at,reason=excluded.reason""",
+            (identity, allocation_id, signal_at, reason),
+        )
+
+
 def order_for_target(positions, desired, instrument, *, fifo=False, over_capacity=False):
     """Plan one legal order, closing existing hedging tickets before reversing."""
     positions = sorted(positions, key=_ticket_order)
@@ -174,6 +196,7 @@ class ConnectedPortfolio:
         self.registry = registry
         self.feed_directory = feed_directory
         self.live_orders = live_orders
+        self.error_logs = ErrorLogs(storage)
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mt5-signal")
         self.lock = Lock()
         self.pending = {}
@@ -246,12 +269,22 @@ class ConnectedPortfolio:
         stamp = pd.Timestamp(now).floor("min")
         status = {"status": "blocked", "last_cycle_at": now.isoformat()}
         try:
-            return self._cycle(profile, snapshot, risk, reader, now, stamp, status, blackout or {})
+            result = self._cycle(profile, snapshot, risk, reader, now, stamp, status, blackout or {})
         except (KeyError, ValueError, MT5Unavailable, ArithmeticError, OSError) as exc:
-            return {**status, "reason": str(exc) or "The portfolio evaluation could not be verified."}
+            result = {**status, "reason": str(exc) or "The portfolio evaluation could not be verified."}
         except Exception:
             LOG.exception("Live portfolio decision failed for %s", identity)
-            return {**status, "reason": "The portfolio evaluation failed."}
+            result = {**status, "reason": "The portfolio evaluation failed. See the worker log for details."}
+        reasons = {}
+        if result.get("opening_blocker"):
+            reasons["window_reductions_only"] = result["opening_blocker"]
+        if result["status"] == "blocked" and result.get("reason"):
+            message = result["reason"]
+            if "target_lots" in result:
+                message += f" · held {result['held_lots']} lot · target {result['target_lots']} lot"
+            reasons["cycle"] = message
+        self.error_logs.blockers("Portfolio decision", identity, SYMBOL, reasons)
+        return result
 
     def _cycle(self, profile, snapshot, risk, reader, now, stamp, status, blackout):
         identity = profile["id"]
@@ -265,31 +298,34 @@ class ConnectedPortfolio:
             raise TradeBlocked("No reviewed US100 execution window is open.")
         origins, equity_by_allocation = portfolio_book(self.storage, profile, snapshot)
         book = [row for row in snapshot["positions"] if row["symbol"] == SYMBOL]
-        owned = [row for row in book if row.get("identifier") in origins and row.get("magic") == MAGIC]
+        portfolio_positions = [row for row in book if row.get("identifier") in origins and row.get("magic") == MAGIC]
+        position_sides = {row.get("type") for row in book}
         stopping = not allocations or (window is not None and window[1] - now <= ACTION_RESERVE)
+        if stopping and allocations:
+            status["opening_blocker"] = "The reviewed execution window is ending. Only position reductions are allowed."
         with self.storage.connect() as db:
             shared_state = db.execute("SELECT state FROM live_net_books WHERE account_id=?", (identity,)).fetchone()
             previous = db.execute("SELECT evidence FROM broker_intents WHERE account_id=? AND intent_id=?",
                                   (identity, intent_id)).fetchone()
         shared = len(allocations) > 1 or shared_state is not None
         virtual_open = shared_state and any(decimal(lots) for lots in json.loads(shared_state["state"])["lots"].values())
-        if stopping and not owned and not virtual_open:
+        if stopping and not portfolio_positions and not virtual_open:
             return {**status, "status": "waiting", "reason": "No portfolio exposure to reduce in this window."}
         if previous:
             sizing = json.loads(previous["evidence"]).get("request", {}).get("sizing", {})
             return {**status, **sizing, "status": "tracking", "signal_at": stamp.isoformat()}
         if any(row["symbol"] == SYMBOL for row in snapshot["orders"]):
             raise TradeBlocked("A US100 pending order must be reconciled before changing portfolio exposure.")
-        if any(row.get("type") not in (0, 1) for row in owned):
+        if position_sides - {0, 1}:
             raise TradeBlocked("The broker returned an unsupported US100 position side.")
         allocation = allocations[0] if len(allocations) == 1 and not shared else None
         allocation_id = (NET_ALLOCATION if shared else allocation.get("allocation_id") if allocation
-                         else origins[owned[0]["identifier"]])
+                         else origins[portfolio_positions[0]["identifier"]])
         if not allocation_id or any(not row.get("allocation_id") for row in allocations):
             raise TradeBlocked("The portfolio allocation is missing its execution identity.")
-        if not stopping and (len(owned) != len(book)
-                             or (not shared and any(origins[row["identifier"]] != allocation_id for row in owned))):
-            raise TradeBlocked("Existing US100 exposure belongs to a different allocation or was entered outside this portfolio.")
+        owned = portfolio_positions if shared or stopping else [
+            row for row in portfolio_positions if origins[row["identifier"]] == allocation_id
+        ]
         mapping = profile["mappings"]["US100"]
         signal_mapping = portfolio_feed(mapping, allocation["sha256"]) if allocation else mapping
         if not stopping and (not signal_mapping or signal_mapping.get("market_clock") != mapping.get("market_clock")):
@@ -301,13 +337,20 @@ class ConnectedPortfolio:
         desired = notional = capital_commitment = Decimal(0)
         held = _held_lots(owned)
         over_capacity = cash_unreconciled = False
+        blocks = {}
+        retained = {}
         if not stopping or shared:
             key = (profile["revision"], stamp, allocation_id, stopping)
+            skipped = None
+            calculating = False
             with self.lock:
                 item = self.pending.get(identity)
                 if item and not item[1].done():
                     return {**status, "status": "calculating"}
                 if not item or item[0] != key:
+                    calculating = True
+                    if item and not item[2] and item[0][1] < stamp:
+                        skipped = item
                     if not getattr(self, "stopping", False):
                         session_start = window[0] if window else stamp - pd.Timedelta(minutes=1)
                         if shared:
@@ -315,8 +358,17 @@ class ConnectedPortfolio:
                             job = self.pool.submit(self._calculate_many, identity, mapping, members, stamp, session_start, reader)
                         else:
                             job = self.pool.submit(self._calculate, identity, signal_mapping, allocation, stamp, session_start, reader)
-                        self.pending[identity] = key, job
-                    return {**status, "status": "calculating"}
+                        self.pending[identity] = key, job, False
+                else:
+                    self.pending[identity] = item[0], item[1], True
+            if skipped:
+                previous_stamp = skipped[0][1].isoformat()
+                failure = skipped[1].exception()
+                message = (f"M1 {previous_stamp} · Signal calculation failed before it could be evaluated: {failure}"
+                           if failure else f"M1 {previous_stamp} · Signal expired before an order decision was made.")
+                self.error_logs.record("Portfolio signal", message, profile_id=identity, symbol=SYMBOL)
+            if calculating:
+                return {**status, "status": "calculating"}
             signal, instrument, quote = item[1].result()
             mark = decimal(max(quote["ask"], quote["bid"]))
         if shared:
@@ -328,8 +380,26 @@ class ConnectedPortfolio:
                                                                profile["currency_digits"])
                 cash_unreconciled = abs(residual) > tolerance
                 notionals = {key: budgets[key] * _fraction(fraction) for key, fraction in signal.items()}
+                owned_sides = {row["type"] for row in owned}
+                for key, amount in notionals.copy().items():
+                    current = book_state.lots.get(key, ZERO)
+                    if amount * current > 0 and abs(amount) <= abs(current) * mark * contract:
+                        continue
+                    foreign_sides = {
+                        0 if lots > 0 else 1 for member, lots in book_state.lots.items() if member != key and lots
+                    }
+                    reason = opposite_signal_reason(owned_sides & foreign_sides, amount)
+                    if reason:
+                        blocks[key] = reason
+                        if amount * current > 0:
+                            retained[key] = current
+                            del notionals[key]
+                        else:
+                            notionals[key] = ZERO
                 notional = sum(notionals.values(), ZERO)
-                desired, targets = net_targets(notionals, mark, instrument)
+                desired, targets = net_targets(notionals, mark, instrument, retained=retained)
+                # Retained allocations contribute existing lots to the broker's total target.
+                notional += sum(retained.values(), ZERO) * mark * contract
                 demands = book_state.cross(targets, mark, contract)
                 book_state.save()
                 status["allocations"] = {
@@ -338,7 +408,7 @@ class ConnectedPortfolio:
                     for key in nav
                 }
                 status["unassigned_pnl"] = str(residual)
-            active_capital = sum((budgets[key] for key in notionals), ZERO)
+            active_capital = sum((budgets[key] for key in signal), ZERO)
             over_capacity = abs(held) > instrument.target_lots(active_capital, mark)
         elif not stopping:
             allocation_equity, capital, capital_commitment = _capital(
@@ -356,7 +426,20 @@ class ConnectedPortfolio:
                                 over_capacity=over_capacity)
         if cash_unreconciled and (plan is None or plan[0] != "close"):
             raise TradeBlocked("Shared portfolio P&L does not reconcile to the MT5 book.")
+        if plan and plan[0] != "close":
+            tracked_positions = portfolio_positions + self.live_orders.manual_sample_positions(identity, book)
+            foreign_sides = {row["type"] for row in tracked_positions if row not in owned}
+            reason = opposite_signal_reason(foreign_sides, desired)
+            if reason:
+                blocks[allocation_id] = reason
+                plan = None
+        if blocks:
+            with self.storage.connect(write=True) as db:
+                _record_signal_blocks(db, profile, stamp, blocks)
         if plan is None:
+            if blocks:
+                return {**status, "status": "ignored", "signal_at": stamp.isoformat(),
+                        "reason": next(iter(blocks.values()))}
             return {**status, "status": "tracking", "signal_at": stamp.isoformat()}
         action, volume, position = plan
         if action != "close" and profile["stage"] == "ftmo_account" and len(owned) >= 4:
@@ -383,14 +466,17 @@ class ConnectedPortfolio:
                           position_side=position["type"])
         else:
             intent.update(target_notional=str(notional), capital_commitment=str(capital_commitment),
-                          contract_size=str(instrument.contract_size))
+                          contract_size=str(instrument.contract_size),
+                          portfolio_position_ids=[row["identifier"] for row in tracked_positions])
+            if len(owned) != len(book):
+                intent["sizing_positions"] = [row["identifier"] for row in owned]
         if shared:
             sign = 1 if action == "buy" or (position and position["type"] == 1) else -1
             attribution, remainder = external_fill(demands, sign * volume)
             if remainder and action == "close":
                 extra, remainder = external_fill({
                     key: -lots - attribution.get(key, ZERO)
-                    for key, lots in book_state.lots.items() if lots * remainder < 0
+                    for key, lots in book_state.lots.items() if key not in retained and lots * remainder < 0
                 }, remainder)
                 for key, delta in extra.items():
                     attribution[key] = attribution.get(key, ZERO) + delta

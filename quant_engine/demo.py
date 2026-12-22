@@ -4,6 +4,9 @@ import numpy as np
 import pandas as pd
 
 
+DEMO_START_OFFSET = 1440 + 14 * 60
+
+
 @lru_cache(maxsize=1)
 def demo_bars() -> pd.DataFrame:
     index = pd.date_range("2026-12-13T00:00:00Z", periods=3 * 1440, freq="min")
@@ -22,7 +25,7 @@ def advance_demo(engine, account_id, count):
         raise ValueError("Simulation step count must be between 1 and 60")
     bars = demo_bars()
     last = engine.dashboard(account_id)["runtime"]["open_utc"]
-    start = bars.index.searchsorted(pd.Timestamp(last), side="right") if last else 1440 + 14 * 60
+    start = bars.index.searchsorted(pd.Timestamp(last), side="right") if last else DEMO_START_OFFSET
     if start >= len(bars):
         raise ValueError("Simulation dataset is exhausted")
     result = None

@@ -1322,6 +1322,55 @@ function portfolios() {
     : [element("p", "No portfolios. Import a Python file to add one.", "muted")]));
 }
 
+function renderManualPortfolio(sample) {
+  const result = byId("manual-portfolio-result");
+  const orders = byId("manual-portfolio-orders");
+  const capital = `Sample capital ${money(sample.allocated_equity)} per account`;
+  orders.replaceChildren();
+  orders.hidden = !sample.accounts?.length;
+  if (sample.net_target === null) {
+    result.textContent = `No target set. ${capital}.`;
+    return;
+  }
+  const direction = sample.net_target > 0 ? "Long" : sample.net_target < 0 ? "Short" : "Flat";
+  const summary = `${direction} · Net target ${percent(100 * sample.net_target)} · Target notional ${money(sample.target_notional)}`;
+  const mode = sample.mode === "simulation" ? "Simulation" :
+    sample.mode === "live" && !sample.accounts.length ? "No MT5 accounts with an allocation On" : "";
+  result.textContent = [capital, summary, mode].filter(Boolean).join(" · ");
+  const labels = {
+    PENDING: "Awaiting result", AT_TARGET: "At target", FILLED: "Filled", BLOCKED: "Blocked",
+    BELOW_MINIMUM: "Below minimum lot", REJECTED: "Rejected", PARTIAL: "Partially filled",
+    UNKNOWN: "Outcome unknown. Check MT5 before retrying", AWAITING_RECONCILIATION: "Awaiting MT5 reconciliation", ERROR: "Error",
+  };
+  for (const account of sample.accounts ?? []) {
+    const trades = account.orders.map((order) => {
+      const action = order.action[0].toUpperCase() + order.action.slice(1);
+      const volume = order.volume || order.requested_volume;
+      return [`${action} ${volume} lots`, order.message, order.retcode && `MT5 code ${order.retcode}`]
+        .filter(Boolean).join(" · ");
+    });
+    orders.append(element("li", [account.name, labels[account.status] ?? account.status, account.message, ...trades]
+      .filter(Boolean).join(" · ")));
+  }
+}
+
+async function loadManualPortfolio() {
+  const form = byId("manual-portfolio-form");
+  const input = form.elements.net_target;
+  const submit = form.querySelector("button");
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const sample = await api("/api/portfolios/manual-sample");
+    if (document.activeElement !== input) input.value = sample.net_target ?? "";
+    renderManualPortfolio(sample);
+  } catch (error) {
+    byId("manual-portfolio-result").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+}
+
 byId("portfolio-detail").addEventListener("cancel", (event) => event.preventDefault());
 byId("portfolio-detail").addEventListener("close", () => { state.selected = null; });
 
@@ -1408,6 +1457,52 @@ function replayResult() {
 
 let usageData;
 let usagePending = false;
+
+let errorLogEntries = [];
+let errorLogBefore = null;
+let errorLogPending = false;
+let viewingOlderErrors = false;
+
+async function updateErrorLogs(action = "refresh") {
+  if (errorLogPending || (action === "older" && errorLogBefore === null)) return;
+  if (action === "clear" && !window.confirm("Clear the error log for this workspace?")) return;
+  const refresh = byId("error-logs-refresh");
+  const clear = byId("error-logs-clear");
+  const older = byId("error-logs-older");
+  const feedback = byId("error-logs-status");
+  errorLogPending = true;
+  refresh.disabled = clear.disabled = older.disabled = true;
+  try {
+    if (action === "clear") {
+      await api("/api/error-logs/clear", { data: {} });
+      errorLogEntries = [];
+      errorLogBefore = null;
+    } else {
+      const query = action === "older" ? `?before=${errorLogBefore}` : "";
+      const result = await api("/api/error-logs" + query);
+      errorLogEntries = action === "older" ? errorLogEntries.concat(result.entries) : result.entries;
+      errorLogBefore = result.next_before;
+    }
+    viewingOlderErrors = action === "older";
+    const profiles = new Map(state.profiles.map((profile) => [profile.id, profile.name]));
+    const rows = errorLogEntries.map((row) => [
+      row.occurred_at.slice(0, 19).replace("T", " "), row.source,
+      profiles.get(row.profile_id) ?? row.profile_id ?? "—", row.symbol ?? "—", row.message,
+    ]);
+    byId("error-logs-list").replaceChildren(table(
+      ["Time (UTC)", "Source", "Account", "Symbol", "Message"], rows, "No errors recorded.",
+    ));
+    feedback.textContent = action === "clear" ? "Error log cleared."
+      : rows.length ? `${rows.length} ${rows.length === 1 ? "entry" : "entries"}` : "";
+    older.hidden = errorLogBefore === null;
+  } catch (error) {
+    feedback.textContent = error.message || "Could not update the error log.";
+  } finally {
+    refresh.disabled = older.disabled = false;
+    clear.disabled = !errorLogEntries.length;
+    errorLogPending = false;
+  }
+}
 
 async function loadUsage() {
   if (usagePending) return;
@@ -1564,12 +1659,15 @@ function showPage(page) {
   }
   status("");
   if (page === "accounts") perform(null, profiles);
-  if (page === "portfolios") perform(null, async () => {
-    const [profiles, accounts] = await Promise.all([api("/api/mt5/profiles"), api("/api/accounts")]);
-    state.profiles = keepCurrentAccounts(state.profiles, profiles);
-    state.accounts = keepCurrentAccounts(state.accounts, accounts);
-    if (state.page === "portfolios") portfolios();
-  });
+  if (page === "portfolios") {
+    loadManualPortfolio();
+    perform(null, async () => {
+      const [profiles, accounts] = await Promise.all([api("/api/mt5/profiles"), api("/api/accounts")]);
+      state.profiles = keepCurrentAccounts(state.profiles, profiles);
+      state.accounts = keepCurrentAccounts(state.accounts, accounts);
+      if (state.page === "portfolios") portfolios();
+    });
+  }
   if (page === "replay") perform(null, async () => {
     const [portfolios, profiles] = await Promise.all([api("/api/portfolios"), api("/api/mt5/profiles")]);
     state.portfolios = portfolios;
@@ -1578,6 +1676,7 @@ function showPage(page) {
   });
   if (page === "risk" && liveProfile()) perform(null, loadGlobalRisk);
   if (page === "usage") loadUsage();
+  if (page === "error-logs") updateErrorLogs();
   if (page === "blackouts") perform(null, loadBlackouts);
   if (CACHED_DISPLAY_PAGES.has(page) && liveProfile()) refreshLive(liveProfile(), true);
   render();
@@ -1589,6 +1688,23 @@ function bindForm(id, submit) {
     perform(event.submitter, () => submit(Object.fromEntries(new FormData(event.currentTarget))));
   });
 }
+
+const manualPortfolioForm = byId("manual-portfolio-form");
+let manualPortfolioRequest;
+manualPortfolioForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const submit = manualPortfolioForm.querySelector("button");
+  if (submit.disabled) return;
+  const target = manualPortfolioForm.elements.net_target.valueAsNumber;
+  perform(submit, async () => {
+    if (manualPortfolioRequest?.net_target !== target) {
+      manualPortfolioRequest = { id: crypto.randomUUID().replaceAll("-", ""), net_target: target };
+    }
+    const sample = await api("/api/portfolios/manual-sample", { data: manualPortfolioRequest });
+    manualPortfolioRequest = undefined;
+    renderManualPortfolio(sample);
+  });
+});
 
 let blackouts;
 let editingBlackout = null;
@@ -1675,6 +1791,9 @@ for (const item of document.querySelectorAll("[data-page]")) {
 accountSelect.addEventListener("change", () => perform(null, loadDashboard));
 byId("usage-refresh").addEventListener("click", loadUsage);
 byId("usage-account").addEventListener("change", renderUsage);
+byId("error-logs-refresh").addEventListener("click", () => updateErrorLogs());
+byId("error-logs-older").addEventListener("click", () => updateErrorLogs("older"));
+byId("error-logs-clear").addEventListener("click", () => updateErrorLogs("clear"));
 byId("advance-one").addEventListener("click", (event) => advance(event.currentTarget, 1));
 byId("advance-many").addEventListener("click", (event) => advance(event.currentTarget, 15));
 byId("live-refresh").addEventListener("click", () => {
@@ -1851,6 +1970,10 @@ setInterval(async () => {
   if (document.hidden) return;
   if (state.page === "usage") {
     await loadUsage();
+    return;
+  }
+  if (state.page === "error-logs") {
+    if (!viewingOlderErrors) await updateErrorLogs();
     return;
   }
   if (state.page === "blackouts") {

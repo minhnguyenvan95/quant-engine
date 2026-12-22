@@ -44,7 +44,7 @@ class ConnectedProtection:
         for row in rows:
             evidence = json.loads(row["evidence"])
             result = evidence.get("result", {})
-            if evidence.get("source") in {"live_market", "portfolio_market"} and result.get("order") not in (None, "0"):
+            if evidence.get("source") in {"live_market", "portfolio_market", "manual_sample"} and result.get("order") not in (None, "0"):
                 receipts[result["order"]] = {**row, "payload": evidence}
         positions, orders = [], []
         unattributed = 0
@@ -127,13 +127,14 @@ class ConnectedProtection:
         self._save(identity, pending, now)
         action = "cancel" if orders else "close"
         target = min(orders or positions, key=lambda row: (row["symbol"], int(row["ticket"])))
+        context = {"action": action, "ticket": target["ticket"], "symbol": target["symbol"],
+                   "volume": str(target["volume"]) if action == "close" else "0"}
         allowed_until = allowed_reduction_until(profile, target["symbol"], now)
         if allowed_until is None:
-            return {**pending, "ready": False, "reason": "The verified FTMO window does not cover the protected symbol."}
+            return {**pending, "ready": False, "blocked_order": context,
+                    "reason": "The verified FTMO window does not cover the protected symbol."}
         intent = {
-            "id": uuid4().hex, "revision": profile["revision"], "symbol": target["symbol"], "action": action,
-            "ticket": target["ticket"], "position_id": target.get("identifier"),
-            "volume": str(target["volume"]) if action == "close" else "0",
+            **context, "id": uuid4().hex, "revision": profile["revision"], "position_id": target.get("identifier"),
             "protect_until": min(observed + timedelta(seconds=15), allowed_until).isoformat(),
         }
         if action == "close" and target["portfolio_members"]:
@@ -145,6 +146,7 @@ class ConnectedProtection:
             result = {**pending, "last_outcome": sent["status"],
                       "retry_at": (now + timedelta(seconds=30)).isoformat() if sent["status"] == "REJECTED" else None}
         except TradeBlocked as exc:
-            result = {**pending, "ready": False, "reason": str(exc), "retry_at": (now + timedelta(seconds=30)).isoformat()}
+            result = {**pending, "ready": False, "reason": str(exc), "blocked_order": context,
+                      "retry_at": (now + timedelta(seconds=30)).isoformat()}
         self._save(identity, result, now)
         return result

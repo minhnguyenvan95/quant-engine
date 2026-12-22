@@ -2,6 +2,9 @@ from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 
+from .error_logs import SCHEMA as ERROR_LOG_SCHEMA, install_error_capture
+from .error_logs import install_manual_sample_error_capture
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS portfolios (
@@ -11,6 +14,21 @@ CREATE TABLE IF NOT EXISTS portfolios (
     source BLOB NOT NULL,
     imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS manual_portfolio_sample (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    preview TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS manual_sample_submissions (
+    id TEXT PRIMARY KEY,
+    result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS live_portfolio_ignored_signals (
+    account_id TEXT NOT NULL,
+    allocation_id TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (account_id, allocation_id)
 );
 CREATE TABLE IF NOT EXISTS simulation_accounts (
     id TEXT PRIMARY KEY,
@@ -163,14 +181,20 @@ class Storage:
         connection = sqlite3.connect(self.path, timeout=15)
         try:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(SCHEMA)
+            connection.executescript(SCHEMA + ERROR_LOG_SCHEMA)
+            connection.execute("BEGIN IMMEDIATE")
             if "revision" not in {row[1] for row in connection.execute("PRAGMA table_info(simulation_accounts)")}:
                 connection.execute("ALTER TABLE simulation_accounts ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
             if "deleted_at" not in {row[1] for row in connection.execute("PRAGMA table_info(portfolios)")}:
                 connection.execute("ALTER TABLE portfolios ADD COLUMN deleted_at TEXT")
             if "archived" not in {row[1] for row in connection.execute("PRAGMA table_info(allocations)")}:
                 connection.execute("ALTER TABLE allocations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
-            connection.execute("PRAGMA user_version = 5")
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version < 8:
+                install_error_capture(connection, recover=version < 6)
+                install_manual_sample_error_capture(connection, recover=version < 7)
+                connection.execute("PRAGMA user_version = 8")
+            connection.commit()
         finally:
             connection.close()
 

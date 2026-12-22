@@ -19,6 +19,7 @@
       <button type="button" data-page="risk">Risk Management</button>
       <button type="button" data-page="blackouts">Trading Blackouts</button>
       <button type="button" data-page="usage">MT5 Usage</button>
+      <button type="button" data-page="error-logs">Error Logs</button>
       <button type="button" data-page="replay">Historical Replay</button>
     </nav>
     <div class="sidebar-foot"><span class="dot"></span> <span id="workspace-mode">Quant Engine</span></div>
@@ -141,6 +142,19 @@
           <h2>Portfolios</h2>
           <label class="file-button">Import Python File<input id="portfolio-import" type="file" accept=".py"></label>
         </div>
+        <article class="portfolio-allocation-editor manual-portfolio-sample" aria-labelledby="manual-portfolio-title">
+          <h3 id="manual-portfolio-title">Manual Target Sample</h3>
+          <form id="manual-portfolio-form" class="allocation-form">
+            <label>net_target
+              <input name="net_target" type="number" min="-1" max="1" step="any" placeholder="0" required
+                     aria-describedby="manual-portfolio-range">
+            </label>
+            <button type="submit">Submit</button>
+          </form>
+          <p id="manual-portfolio-range" class="muted">Enter a target from −1 to 1. Zero closes the sample’s positions. In live mode, Submit trades US100.cash on MT5 accounts with an allocation On.</p>
+          <p id="manual-portfolio-result" class="muted" role="status"></p>
+          <ul id="manual-portfolio-orders" class="muted" hidden></ul>
+        </article>
         <div id="portfolio-list"></div>
       </article>
       <dialog id="portfolio-detail" class="panel portfolio-dialog"></dialog>
@@ -230,6 +244,19 @@
         <div id="usage-infrastructure"></div>
       </article>
     </section>
+    <section id="error-logs" class="page" hidden>
+      <article class="panel">
+        <div class="panel-heading">
+          <p id="error-logs-status" class="muted" role="status">Loading errors…</p>
+          <div class="actions">
+            <button type="button" id="error-logs-refresh" class="secondary">Refresh</button>
+            <button type="button" id="error-logs-clear" class="secondary danger" disabled>Clear</button>
+          </div>
+        </div>
+        <div id="error-logs-list"></div>
+        <button type="button" id="error-logs-older" class="secondary" hidden>Load older</button>
+      </article>
+    </section>
     <section id="blackouts" class="page" hidden>
       <article class="panel">
         <div class="panel-heading">
@@ -274,6 +301,7 @@
             <label>End (local time)<input name="end_local" type="datetime-local"></label>
           </div>
         </div>
+        <p class="muted">Replay uses the M1 data to estimate the Friday market close. It exits positions 30 minutes before that time and blocks entries until trading resumes.</p>
         <button>Run Replay</button>
         <p id="replay-progress" class="muted" role="status" hidden></p>
       </form>

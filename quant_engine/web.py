@@ -1,6 +1,7 @@
 import argparse
 from contextlib import nullcontext
 from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -14,7 +15,8 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
@@ -28,6 +30,7 @@ from .connected_portfolio import ConnectedPortfolio
 from .connected_protection import ConnectedProtection
 from .connected_risk import ConnectedDailyRisk, observed_opening_positions
 from .engine import RevisionConflict, SimulationEngine, encode
+from .error_logs import ErrorLogs
 from .market import M1RangeError
 from .mt5_adapter import MT5HistoryMissing, MT5HistoryUnavailable, MT5Profile, MT5Unavailable
 from .mt5_observations import MT5Observations
@@ -38,6 +41,7 @@ from .live_readiness import assess_live_readiness, record_standard_2_step
 from .live_feed import (MAX_ARCHIVE_BYTES, SYMBOL, archive_digest, contract_snapshot, dataset_fingerprint,
                         load_archive, match_broker_clock, publish_archive)
 from .live_orders import LiveOrders, order_input
+from .manual_portfolio import ManualPortfolioSample, ManualTarget, live_sample_target, sample_enabled, sample_order
 from .mt5_execution import TradeBlocked, broker_permissions, portfolio_tag
 from .monitor import ConnectedMonitor, MonitorSnapshots
 from .registry import PortfolioRegistry
@@ -59,7 +63,9 @@ LOG = logging.getLogger(__name__)
 class WebApplication:
     def __init__(self, database, config_root=None):
         self.storage = Storage(database)
+        self.error_logs = ErrorLogs(self.storage)
         self.registry = PortfolioRegistry(self.storage)
+        self.manual_portfolio = ManualPortfolioSample(self.storage)
         self.engine = SimulationEngine(self.registry)
         self.configuration = Configuration(config_root or self.storage.path.parent / "config", self.storage)
         self.mt5_replay_history = MT5ReplayHistory(self.configuration.root / "replay-m1.sqlite3")
@@ -295,7 +301,7 @@ class WebApplication:
                 "key": account_key(profile["server"], profile["login"]),
                 "name": profile["name"], "login": profile["login"], "server": profile["server"],
                 "pending_orders": len(snapshot["orders"]) if snapshot else None,
-                "opening_position_ids": observed_opening_positions(snapshot, opened) if snapshot else None,
+                "opening_position_ids": observed_opening_positions(snapshot, opened, profile=profile) if snapshot else None,
                 "observed_at": observed,
                 "snapshot_age_seconds": round((now - datetime.fromisoformat(observed)).total_seconds(), 1) if observed else None,
                 "worker_status": heartbeat["status"],
@@ -371,6 +377,8 @@ class WebApplication:
             "risk_guard_ready": protection.get("ready") is True,
             "execution_worker_ready": live_worker,
         })
+        if protect and self.allow_automation:
+            self._log_execution_gates(profile, settings, risk, reconciliation, protection, readiness)
         runtime = {"status": "blocked", "last_cycle_at": None}
         if live_worker and readiness["execution_calendar"]["status"] in {"waiting", "blackout"}:
             runtime["status"] = "paused" if readiness["execution_calendar"]["status"] == "blackout" else "waiting"
@@ -407,27 +415,145 @@ class WebApplication:
             self.monitor_snapshots.record(profile, "ok", settings_revision=settings["revision"], snapshot=result)
         return result
 
+    def _log_execution_gates(self, profile, settings, risk, reconciliation, protection, readiness):
+        identity = profile["id"]
+        portfolio = {}
+        if any(row["enabled"] for row in profile["allocations"]):
+            if settings["mode"] != "live":
+                portfolio["workspace_live_disabled"] = "Live portfolio execution is disabled for this workspace."
+            else:
+                if risk["phase"] != "active":
+                    code = risk.get("reason_code", risk["phase"])
+                    portfolio[code] = f"{code} · {risk.get('reason') or risk['phase']}"
+                for blocker in readiness["blockers"]:
+                    code = blocker["code"]
+                    if code == "risk_guard_unavailable" and risk["phase"] != "active":
+                        continue
+                    message = reconciliation.get("reason") if code == "broker_state_unreconciled" else blocker["message"]
+                    portfolio[code] = f"{code} · {message or blocker['message']}"
+        elif profile["allocations"] and settings["mode"] == "live":
+            portfolio["allocations_disabled"] = "Opening orders are blocked because all portfolio allocations are disabled."
+        self.error_logs.blockers("Portfolio execution gate", identity, SYMBOL, portfolio)
+        protective = {}
+        if (risk["phase"] in {"paused_daily_loss", "paused_maximum_loss"}
+                or protection.get("phase") == "flattening"):
+            if protection.get("reason"):
+                order = protection.get("blocked_order")
+                context = (f"{order['symbol']} {order['action'].upper()} {order['volume']} lot · ticket {order['ticket']} · "
+                           if order else "")
+                protective["blocked"] = f"{context}Protective reduction blocked · {protection['reason']}"
+            if protection.get("unattributed"):
+                protective["ownership"] = "Protective reduction cannot verify ownership of all open positions or orders."
+        self.error_logs.blockers("Protective MT5 order", identity, SYMBOL, protective)
+
     def trade_mt5(self, profile_id, body):
-        intent = order_input(body)
-        self.configuration.get_approved_profile(profile_id)
-        with self._profile_lock(profile_id), self._dispatch_lock():
-            snapshot = self._dashboard(profile_id, fresh=True)
-            profile = self.configuration.get_approved_profile(profile_id)
-            if profile["revision"] != intent["revision"]:
-                raise RevisionConflict("Profile changed before sending the order")
-            if self.simulation_enabled() or profile["execution_mode"] != "live":
-                raise TradeBlocked("Live trading is unavailable for this workspace or profile.")
-            reader = self.mt5_reader(profile_id)
-            try:
-                result = self.live_orders.submit(profile, intent, reader, snapshot, snapshot["daily_risk"])
-                if result["status"] in {"DONE", "PARTIAL", "UNKNOWN"}:
-                    self._display_latest.pop(profile_id, None)
-                    if isinstance(self.monitor, MonitorSnapshots):
-                        self.monitor.clear(profile_id)
-                    self._post_trade_refresh[profile_id] = profile["revision"]
-                return result
-            finally:
-                self._mt5_latest.pop(profile_id, None)
+        intent = None
+        try:
+            intent = order_input(body)
+            self.configuration.get_approved_profile(profile_id)
+            with self._profile_lock(profile_id), self._dispatch_lock():
+                snapshot = self._dashboard(profile_id, fresh=True)
+                profile = self.configuration.get_approved_profile(profile_id)
+                if profile["revision"] != intent["revision"]:
+                    raise RevisionConflict("Profile changed before sending the order")
+                if self.simulation_enabled() or profile["execution_mode"] != "live":
+                    raise TradeBlocked("Live trading is unavailable for this workspace or profile.")
+                reader = self.mt5_reader(profile_id)
+                return self._dispatch_live_order(profile, intent, reader, snapshot)
+        except (ValueError, MT5Unavailable, KeyError) as exc:
+            message = str(exc) or "The order could not be prepared."
+            symbol = body.get("symbol")
+            if not isinstance(symbol, str) or not re.fullmatch(r"[\x21-\x7E]{1,32}", symbol):
+                symbol = None
+            if intent:
+                ticket = f" · ticket {intent['ticket']}" if intent["ticket"] else ""
+                message = (
+                    f"{intent['action'].upper()} {intent['volume']} lot{ticket} · Blocked · {message} · request {intent['id']}"
+                )
+            elif body.get("action") in ("buy", "sell", "close"):
+                message = f"{body['action'].upper()} · Blocked · {message}"
+            self.error_logs.record("Manual MT5 order", message, profile_id=profile_id,
+                                   symbol=symbol)
+            raise
+
+    def _dispatch_live_order(self, profile, intent, reader, snapshot, *, sample=False):
+        profile_id = profile["id"]
+        try:
+            result = self.live_orders.submit(profile, intent, reader, snapshot, snapshot["daily_risk"], sample=sample)
+            if result["status"] in {"DONE", "PARTIAL", "UNKNOWN"}:
+                self._display_latest.pop(profile_id, None)
+                if isinstance(self.monitor, MonitorSnapshots):
+                    self.monitor.clear(profile_id)
+                self._post_trade_refresh[profile_id] = profile["revision"]
+            return result
+        finally:
+            self._mt5_latest.pop(profile_id, None)
+
+    def submit_manual_sample(self, body):
+        portfolio = ManualTarget(body.get("net_target"))
+        submission_id = body.get("id", uuid4().hex)
+        if not isinstance(submission_id, str) or not re.fullmatch(r"[a-f0-9]{32}", submission_id):
+            raise TradeBlocked("Provide a valid sample submission ID.")
+        with _hold_lock(self.configuration.root / "manual-sample.lock", monotonic() + 4):
+            settings = self.configuration.global_settings()
+            profiles = [row for row in self.configuration.profiles() if sample_enabled(row)] if settings["mode"] == "live" else []
+            sample, started = self.manual_portfolio.start(submission_id, portfolio, profiles, settings["mode"])
+            if not started:
+                return sample
+            notional = Decimal(str(portfolio.net_target)) * sample["allocated_equity"]
+            for profile, outcome in zip(profiles, sample["accounts"]):
+                try:
+                    self._submit_manual_sample_account(profile, settings, notional, outcome)
+                except MT5Busy:
+                    outcome.update(status="BLOCKED", message="The MT5 terminal is busy. Check the results and try again.")
+                except MT5Unavailable:
+                    outcome.update(status="BLOCKED", message="Could not connect to the configured MT5 account.")
+                except ValueError as exc:
+                    outcome.update(status="BLOCKED", message=str(exc))
+                except Exception:
+                    LOG.exception("Manual sample failed for MT5 profile %s", profile["id"])
+                    outcome.update(status="ERROR", message="Could not verify the submission. Check MT5 before retrying.")
+                self.manual_portfolio.save(sample)
+            return sample
+
+    def _submit_manual_sample_account(self, profile, settings, notional, outcome):
+        profile_id = profile["id"]
+        target = None
+        while True:
+            with self._profile_lock(profile_id):
+                self._verify_dispatch_revision(profile, settings)
+                self.configuration.get_approved_profile(profile_id)
+                if profile["execution_mode"] != "live" or profile["currency"] != "USD" or profile["account_mode"] != "hedging":
+                    raise TradeBlocked("The sample requires a live USD hedging account.")
+                reader = self.mt5_reader(profile_id)
+                if target is None:
+                    target = live_sample_target(reader, notional)
+                    outcome["target_lots"] = str(target[1])
+                instrument, desired = target
+                snapshot = self._dashboard(profile_id, fresh=True)
+                account = snapshot["account"]
+                if account["currency"] != "USD" or account["account_mode"] != "hedging":
+                    raise TradeBlocked("The verified MT5 account must use USD and hedging.")
+                if not snapshot["reconciliation"]["current"]:
+                    status = "AWAITING_RECONCILIATION" if outcome["orders"] else "BLOCKED"
+                    outcome.update(status=status, message=snapshot["reconciliation"]["reason"])
+                    return
+                book = [position for position in snapshot["positions"] if position["symbol"] == SYMBOL]
+                owned = self.live_orders.manual_sample_positions(profile_id, book)
+                intent = sample_order(profile, snapshot, book, owned, instrument, desired, notional, uuid4().hex)
+                if intent is None:
+                    if notional and not desired:
+                        outcome.update(status="BELOW_MINIMUM", message="The target is smaller than the MT5 minimum lot.")
+                    else:
+                        outcome.update(status="FILLED" if outcome["orders"] else "AT_TARGET")
+                    return
+                with self._dispatch_lock():
+                    self._verify_dispatch_revision(profile, settings)
+                    order = self._dispatch_live_order(profile, intent, reader, snapshot, sample=True)
+                outcome["orders"].append(order)
+                if order["status"] != "DONE":
+                    outcome["status"] = order["status"]
+                    return
 
     def set_mt5_allocation(self, profile_id, body):
         with self._profile_lock(profile_id):
@@ -550,8 +676,8 @@ def replay_equity(value):
     return amount
 
 
-def replay_response(bars, initial_equity, portfolio, strategy):
-    replay = simulate_history(bars, initial_equity, strategy=strategy)
+def replay_response(bars, initial_equity, portfolio, strategy, *, history_end=None):
+    replay = simulate_history(bars, initial_equity, strategy=strategy, history_end=history_end)
     curve = replay.equity_curve
     positions = np.unique(np.linspace(0, len(curve) - 1, min(len(curve), 500), dtype=int))
     return {
@@ -567,6 +693,11 @@ def replay_response(bars, initial_equity, portfolio, strategy):
 def handler_for(app):
     class Handler(BaseHTTPRequestHandler):
         def respond(self, status, body, content_type="application/json"):
+            if status >= 500 and isinstance(body, dict) and "error" in body:
+                path = urlsplit(self.path).path
+                order_unavailable = status == HTTPStatus.SERVICE_UNAVAILABLE and path.endswith("/market-orders")
+                if not path.startswith("/api/error-logs") and not order_unavailable:
+                    app.error_logs.record(f"{self.command} {path}", body["error"])
             if not isinstance(body, bytes):
                 body = encode(body).encode("utf-8")
             self.send_response(status)
@@ -646,6 +777,23 @@ def handler_for(app):
         do_POST = handle_request
 
         def dispatch(self, path):
+            if path == "/api/portfolios/manual-sample":
+                if self.command == "GET":
+                    return self.respond(200, app.manual_portfolio.get())
+                try:
+                    return self.respond(200, app.submit_manual_sample(self.json_body()))
+                except (ValueError, MT5Unavailable) as exc:
+                    app.error_logs.record("Manual portfolio sample", f"Submission blocked · {exc}", symbol=SYMBOL)
+                    raise
+            if self.command == "GET" and path == "/api/error-logs":
+                cursor = parse_qs(urlsplit(self.path).query).get("before", [None])[0]
+                before = int(cursor) if cursor is not None else None
+                if before is not None and not 0 < before < 2**63:
+                    raise ValueError("Invalid error log cursor")
+                return self.respond(200, app.error_logs.page(before))
+            if self.command == "POST" and path == "/api/error-logs/clear":
+                self.json_body()
+                return self.respond(200, app.error_logs.clear())
             if path == "/api/trading-blackouts":
                 if self.command == "GET":
                     return self.respond(200, app.trading_blackouts.dashboard())
@@ -734,7 +882,7 @@ def handler_for(app):
                         })
                     except MT5HistoryUnavailable as exc:
                         return self.respond(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
-                    result = replay_response(bars, amount, portfolio, strategy)
+                    result = replay_response(bars, amount, portfolio, strategy, history_end=body["end_utc"])
                     result["mt5_history"] = {"symbol": symbol, **stats}
                     return self.respond(200, result)
             account = re.fullmatch(r"/api/accounts/([a-f0-9]{32})(?:/(advance|allocations|risk))?", path)
@@ -769,7 +917,13 @@ def handler_for(app):
                 if profile[2] == "allocations":
                     return self.respond(200, app.set_mt5_allocation(profile[1], self.json_body()))
                 if profile[2] == "market-orders":
-                    return self.respond(200, app.trade_mt5(profile[1], self.json_body()))
+                    try:
+                        body = self.json_body()
+                    except ValueError:
+                        app.error_logs.record("Manual MT5 order", "Order blocked · Invalid order request body.",
+                                               profile_id=profile[1])
+                        raise
+                    return self.respond(200, app.trade_mt5(profile[1], body))
                 if profile[2] == "instrument-check":
                     return self.respond(200, app.check_mt5_instrument(profile[1]))
                 if profile[2] == "ftmo-account":
@@ -826,6 +980,9 @@ def run_monitor(database, config_root, *, persistent):
                 raise RuntimeError("The MT5 monitor stopped unexpectedly")
         except KeyboardInterrupt:
             pass
+        except Exception as exc:
+            app.error_logs.record("MT5 worker", f"Background execution stopped ({type(exc).__name__}): {exc}")
+            raise
         finally:
             if app.monitor.thread.ident is not None:
                 app.monitor.thread.join()

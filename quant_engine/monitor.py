@@ -7,6 +7,7 @@ import logging
 from threading import Event, Lock, Thread
 from time import monotonic, time
 
+from .error_logs import ErrorLogs
 from .mt5_adapter import MT5Unavailable
 from .mt5_worker import MT5Busy
 
@@ -31,10 +32,13 @@ class MonitorSnapshots:
             else:
                 db.execute("DELETE FROM mt5_monitor_snapshots WHERE profile_id=?", (profile_id,))
 
-    def record(self, profile, status, *, settings_revision=None, snapshot=None):
+    def record(self, profile, status, *, settings_revision=None, snapshot=None, error=None):
         stamp = datetime.now(timezone.utc).isoformat()
         payload = json.dumps(snapshot) if snapshot is not None else None
         with self.storage.connect(write=True) as db:
+            reasons = {} if status == "ok" else {status: error or "Could not refresh the MT5 account."}
+            ErrorLogs.update_blockers(db, "MT5 monitor", profile["id"], None, reasons)
+            ErrorLogs.update_blockers(db, "MT5 worker heartbeat", profile["id"], None, {})
             db.execute("""INSERT INTO mt5_monitor_snapshots VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT (profile_id) DO UPDATE SET
                     profile_revision=excluded.profile_revision, checked_at=excluded.checked_at, status=excluded.status,
@@ -57,6 +61,16 @@ class MonitorSnapshots:
             return {"status": "starting", "checked_at": None}
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(row["checked_at"])).total_seconds()
         status = row["status"] if 0 <= age <= _HEARTBEAT_MAX_AGE_SECONDS else "stale"
+        if status == "stale":
+            with self.storage.connect(write=True) as db:
+                unchanged = db.execute(
+                    "SELECT 1 FROM mt5_monitor_snapshots WHERE profile_id=? AND profile_revision=? AND checked_at=?",
+                    (profile["id"], profile["revision"], row["checked_at"]),
+                ).fetchone()
+                if unchanged:
+                    ErrorLogs.update_blockers(db, "MT5 worker heartbeat", profile["id"], None, {
+                        "stale": f"The MT5 worker has no fresh account check. Last check: {row['checked_at']}.",
+                    })
         result = {"status": status, "checked_at": row["checked_at"]}
         if status == "ok" and row["snapshot"]:
             snapshot = json.loads(row["snapshot"])
@@ -126,6 +140,7 @@ class ConnectedMonitor:
 
     def _observe(self, profile, observer=None):
         status = "error"
+        error = None
         blockers = []
         runtime = None
         try:
@@ -136,8 +151,15 @@ class ConnectedMonitor:
             if snapshot is not None:
                 blockers = snapshot["execution_readiness"]["blockers"]
                 runtime = snapshot.get("portfolio_runtime")
-        except MT5Busy:
+        except MT5Busy as exc:
             status = "busy"
+            error = str(exc) or "MT5 is busy. The order state could not be refreshed."
+            raise
+        except (MT5Unavailable, ValueError, OSError) as exc:
+            error = str(exc) or "Could not refresh the MT5 account."
+            raise
+        except Exception as exc:
+            error = f"MT5 observation failed ({type(exc).__name__}). See the worker log for details."
             raise
         else:
             status = "ok"
@@ -146,7 +168,7 @@ class ConnectedMonitor:
             with self._check_lock:
                 self._checks[profile["id"]] = (profile["revision"], monotonic(), stamp, status, blockers, runtime)
             if self.snapshots is not None and status != "ok":
-                self.snapshots.record(profile, status)
+                self.snapshots.record(profile, status, error=error)
 
     def _schedule(self, pool, pending):
         for profile_id, future in list(pending.items()):

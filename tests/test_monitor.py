@@ -6,11 +6,32 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
 
+from quant_engine.error_logs import ErrorLogs
 from quant_engine.monitor import ConnectedMonitor, MonitorSnapshots
 from quant_engine.storage import Storage
 
 
 class ConnectedMonitorTests(unittest.TestCase):
+    def test_monitor_logs_the_start_of_each_outage(self):
+        profile = {"id": "account", "revision": 1}
+        with TemporaryDirectory() as directory:
+            storage = Storage(Path(directory) / "monitor.sqlite3")
+            monitor = MonitorSnapshots(storage)
+            logs = ErrorLogs(storage)
+            monitor.record(profile, "error")
+            monitor.record(profile, "error")
+            entry, = logs.page()["entries"]
+            self.assertEqual((entry["source"], entry["profile_id"]), ("MT5 monitor", profile["id"]))
+            logs.clear()
+            monitor.record(profile, "error")
+            self.assertEqual(logs.page()["entries"], [])
+            monitor.record(profile, "ok")
+            monitor.record(profile, "error")
+            self.assertEqual(len(logs.page()["entries"]), 1)
+            monitor.record(profile, "busy", error="MT5 terminal lock timed out.")
+            busy = logs.page()["entries"][0]
+            self.assertEqual((busy["source"], busy["message"]), ("MT5 monitor", "MT5 terminal lock timed out."))
+
     def test_default_monitor_polls_twice_per_minute_without_schedule_drift(self):
         monitor = ConnectedMonitor(SimpleNamespace())
         with (
@@ -41,6 +62,11 @@ class ConnectedMonitorTests(unittest.TestCase):
                 stale = datetime.now(timezone.utc) - timedelta(seconds=46)
                 db.execute("UPDATE mt5_monitor_snapshots SET checked_at=?", (stale.isoformat(),))
             self.assertEqual(reader.heartbeat(profile)["status"], "stale")
+            self.assertEqual(reader.heartbeat(profile)["status"], "stale")
+            heartbeat = [row for row in ErrorLogs(writer.storage).page()["entries"]
+                         if row["source"] == "MT5 worker heartbeat"]
+            self.assertEqual(len(heartbeat), 1)
+            self.assertIn("no fresh account check", heartbeat[0]["message"])
             writer.clear(profile["id"])
             self.assertIsNone(reader.snapshot(profile, 4))
 

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -17,10 +18,13 @@ from uuid import uuid4
 
 from quant_engine.artifacts import BUNDLED_PATH, BUNDLED_SHA256
 from quant_engine.demo import demo_bars
+from quant_engine.manual_portfolio import ManualPortfolioSample
 from quant_engine.mt5_adapter import MT5Unavailable
+from quant_engine.mt5_execution import MAGIC
 from quant_engine.mt5_usage import account_key
 from quant_engine.mt5_worker import MT5Busy
 from quant_engine.remote import main as remote_main, remote_handler
+from quant_engine.storage import SCHEMA, Storage
 from quant_engine.web import REPLAY_ARCHIVE, WebApplication, handler_for
 
 
@@ -65,6 +69,228 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(dashboard["runtime"], snapshot)
         self.assertEqual(len(dashboard["history"]), 1)
+
+    def test_error_logs_migrate_capture_and_clear_without_changing_trade_journal(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "errors.sqlite3"
+            account = uuid4().hex
+            started = datetime.now(timezone.utc).isoformat()
+            evidence = json.dumps({"source": "portfolio_market", "result": {"message": "MT5 check failed"}})
+            with closing(sqlite3.connect(database)) as db, db:
+                db.executescript(SCHEMA)
+                db.execute("PRAGMA user_version = 5")
+                db.executemany("INSERT INTO broker_intents VALUES (?, ?, 'US100.cash', 'buy', '', '0.01', ?, ?, 1, ?)", [
+                    ("rejected", account, "REJECTED", started, evidence),
+                    ("pending", account, "PREPARED", started, '{"source":"live_market"}'),
+                ])
+
+            app = WebApplication(database)
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler_for(app)) as server:
+                def request(method, path, *, protected=True):
+                    with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as connection:
+                        headers = {"X-Quant-Engine": "1"} if protected else {}
+                        connection.request(method, path, "{}" if method == "POST" else None, headers)
+                        response = connection.getresponse()
+                        return response.status, json.loads(response.read())
+
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    logs = "/api/error-logs"
+                    status, page = request("GET", logs)
+                    self.assertEqual(status, 200)
+                    entry, = page["entries"]
+                    self.assertEqual((entry["source"], entry["symbol"]), ("Portfolio MT5 order", "US100.cash"))
+                    self.assertIn("MT5 check failed", entry["message"])
+                    self.assertEqual(request("POST", logs + "/clear", protected=False)[0], 403)
+                    self.assertEqual(request("POST", logs + "/clear"), (200, {"deleted": 1}))
+
+                    reopened = Storage(database)
+                    self.assertEqual(request("GET", logs)[1]["entries"], [])
+                    with reopened.connect(write=True) as db:
+                        db.execute("UPDATE broker_intents SET state='UNKNOWN' WHERE intent_id='pending'")
+                        self.assertEqual(db.execute("SELECT count(*) FROM broker_intents").fetchone()[0], 2)
+                    entry, = request("GET", logs)[1]["entries"]
+                    self.assertEqual(entry["source"], "Manual MT5 order")
+                    self.assertIn("outcome is unknown", entry["message"])
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=5)
+
+    def test_error_logs_recover_saved_manual_sample_warnings_once(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "errors.sqlite3"
+            warning, filled = uuid4().hex, uuid4().hex
+            sample = {"accounts": [
+                {"id": warning, "status": "BELOW_MINIMUM", "message": "The target is smaller than the MT5 minimum lot."},
+                {"id": filled, "status": "FILLED"},
+            ]}
+            with closing(sqlite3.connect(database)) as db, db:
+                db.executescript(SCHEMA)
+                db.execute("PRAGMA user_version = 6")
+                db.execute("INSERT INTO manual_sample_submissions VALUES (?, ?)", (uuid4().hex, json.dumps(sample)))
+
+            app = WebApplication(database)
+            entry, = app.error_logs.page()["entries"]
+            self.assertEqual((entry["profile_id"], entry["symbol"]), (warning, "US100.cash"))
+            self.assertEqual(entry["message"], "Below minimum lot · The target is smaller than the MT5 minimum lot. "
+                                               "(Recovered from a previous submission.)")
+            self.assertEqual(app.error_logs.clear(), {"deleted": 1})
+            self.assertEqual(WebApplication(database).error_logs.page()["entries"], [])
+
+    def test_error_logs_capture_and_deduplicate_execution_gates_until_recovery(self):
+        with TemporaryDirectory() as directory:
+            app = WebApplication(Path(directory) / "errors.sqlite3")
+            profile = {"id": uuid4().hex, "allocations": [{"enabled": True}]}
+            settings = {"mode": "live"}
+            risk = {"phase": "blocked_unverified", "reason_code": "ambiguous_deal_time", "reason": "Clock unverified."}
+            readiness = {"blockers": [{"code": "trading_blackout", "message": "Blackout until 08:00."},
+                                      {"code": "risk_guard_unavailable", "message": "Risk unavailable."}]}
+            for _ in range(2):
+                app._log_execution_gates(profile, settings, risk, {}, {}, readiness)
+            entries = app.error_logs.page()["entries"]
+            self.assertEqual(len(entries), 2)
+            self.assertCountEqual([row["message"] for row in entries], [
+                "ambiguous_deal_time · Clock unverified.", "trading_blackout · Blackout until 08:00.",
+            ])
+            app._log_execution_gates(profile, settings, {"phase": "active"}, {}, {}, {"blockers": []})
+            app._log_execution_gates(profile, settings, risk, {}, {}, readiness)
+            self.assertEqual(len(app.error_logs.page()["entries"]), 4)
+
+    def test_manual_portfolio_sample_saves_target_in_simulation(self):
+        path = "/api/portfolios/manual-sample"
+        config = self.application.configuration
+        policy = config.global_settings()
+        config.write_global({**policy, "mode": "simulation"}, expected_revision=policy["revision"])
+        self.addCleanup(lambda: config.write_global(policy, expected_revision=config.global_settings()["revision"]))
+        with patch.object(self.application, "mt5_reader") as reader:
+            self.assertEqual(self.request("GET", path), (200, {"net_target": None, "allocated_equity": 2_500}))
+            self.assertEqual(self.request("POST", path, {"net_target": 0.5}, protected=False)[0], 403)
+            for value in (0.5, -0.5, 0):
+                status, sample = self.request("POST", path, {"net_target": value})
+                self.assertEqual(status, 200)
+                self.assertEqual(sample["net_target"], value)
+                self.assertEqual(sample["simulated_exposure"], value)
+                self.assertEqual(sample["target_notional"], value * sample["allocated_equity"])
+                self.assertEqual(sample["gross_target"], abs(value))
+                self.assertEqual((sample["mode"], sample["accounts"]), ("simulation", []))
+                self.assertEqual(self.request("GET", path), (200, sample))
+            for value in (-1.01, 1.01, True, None, "0.5"):
+                self.assertEqual(self.request("POST", path, {"net_target": value})[0], 400)
+            self.assertEqual(self.request("GET", path), (200, sample))
+            self.assertEqual(ManualPortfolioSample(Storage(self.application.storage.path)).get(), sample)
+            reader.assert_not_called()
+
+    def test_manual_sample_submits_to_enabled_mt5_accounts_and_only_closes_its_own_positions(self):
+        with TemporaryDirectory() as directory:
+            app = WebApplication(Path(directory) / "test.sqlite3")
+            config = app.configuration
+            profiles = {}
+            for index, (name, flags) in enumerate((
+                ("First", [True, True]), ("Offline", [True]), ("Second", [True]), ("Off", [False]),
+            ), start=1):
+                row = config.write_profile({
+                    "name": name, "login": index, "server": "Test broker", "account_mode": "hedging",
+                    "terminal_path": rf"C:\MT5-{index}\terminal64.exe", "data_path": rf"C:\MT5-Data-{index}",
+                    "allocations": [{"enabled": flag, "initial_budget": "1000"} for flag in flags],
+                })
+                profiles[name] = row
+            settings = config.global_settings()
+            config.write_global({
+                **settings, "mode": "live", "approved_terminals": [row["terminal_path"] for row in profiles.values()],
+            }, expected_revision=settings["revision"])
+            foreign = {"symbol": "US100.cash", "ticket": "999", "identifier": "999", "type": 1, "magic": 0, "volume": 0.1}
+            positions = {row["id"]: [foreign.copy()] for row in profiles.values()}
+            deals = {row["id"]: [] for row in profiles.values()}
+            sent = []
+            market = {
+                "symbol": "US100.cash", "contract_observed": True, "quote": {"current": True, "bid": 19_999, "ask": 20_000},
+                "contract": {
+                    "point": 0.01, "trade_tick_size": 0.01, "trade_tick_value_profit": 0.01, "trade_tick_value_loss": 0.01,
+                    "trade_contract_size": 1, "volume_min": 0.01, "volume_max": 100, "volume_step": 0.01, "volume_limit": 0,
+                    "currency_profit": "USD", "trade_calc_mode": 0, "trade_mode": 4,
+                },
+            }
+
+            def dashboard(identity, *, fresh):
+                now = datetime.now(timezone.utc)
+                snapshot = {
+                    "account": {
+                        "currency": "USD", "account_mode": "hedging", "balance": 10_000, "equity": 10_000,
+                        "observed_at": now.isoformat(), "broker_trade_mode": "real", "trade_allowed": True,
+                        "trade_expert": True, "terminal_trade_allowed": True,
+                    },
+                    "daily_risk": {"phase": "active", "equity_floor": 9000, "reset_at_utc": (now + timedelta(hours=1)).isoformat()},
+                    "positions": positions[identity].copy(), "orders": [], "deals": deals[identity].copy(), "history_complete": True,
+                }
+                return {**snapshot, "reconciliation": app.live_orders.reconcile(identity, snapshot)}
+
+            def reader(identity):
+                if identity == profiles["Offline"]["id"]:
+                    raise MT5Unavailable("Test connection failure")
+
+                def trade(intent):
+                    sent.append((identity, intent))
+                    ticket = str(len(sent) + 100)
+                    action, volume = intent["action"], float(intent["volume"])
+                    entry = 1 if action == "close" else 0
+                    position_id = intent.get("position_id", ticket)
+                    if entry:
+                        position = next(row for row in positions[identity] if row["identifier"] == position_id)
+                        positions[identity].remove(position)
+                        side = 1 - position["type"]
+                    else:
+                        side = 0 if action == "buy" else 1
+                        positions[identity].append({
+                            "symbol": intent["symbol"], "ticket": ticket, "identifier": ticket,
+                            "type": side, "volume": volume, "magic": MAGIC,
+                        })
+                    deals[identity].append({
+                        "ticket": ticket, "symbol": intent["symbol"], "order": ticket, "position_id": position_id,
+                        "entry": entry, "type": side, "volume": volume, "magic": MAGIC, "comment": intent["broker_comment"],
+                    })
+                    return {"status": "DONE", "order": ticket, "volume": volume}
+
+                return SimpleNamespace(instrument=lambda _: market, trade=trade)
+
+            with patch.object(app, "mt5_reader", side_effect=reader), patch.object(app, "_dashboard", side_effect=dashboard):
+                body = {"id": uuid4().hex, "net_target": 1}
+                sample = app.submit_manual_sample(body)
+                outcomes = {row["name"]: row["status"] for row in sample["accounts"]}
+                self.assertEqual(outcomes, {"First": "FILLED", "Second": "FILLED", "Offline": "BLOCKED"})
+                selected = {profiles["First"]["id"], profiles["Second"]["id"]}
+                self.assertEqual({identity for identity, _ in sent}, selected)
+                self.assertEqual([(intent["action"], intent["volume"]) for _, intent in sent], [("buy", "0.12")] * 2)
+                self.assertEqual(app.submit_manual_sample(body), sample)
+                self.assertEqual(len(sent), 2)
+
+                sample = app.submit_manual_sample({"net_target": -0.5})
+                for identity in selected:
+                    self.assertEqual([request["action"] for key, request in sent if key == identity], ["buy", "close", "sell"])
+                    self.assertEqual([row["volume"] for row in positions[identity] if row["magic"] == MAGIC], [0.06])
+
+                sample = app.submit_manual_sample({"net_target": 0})
+                self.assertEqual(app.manual_portfolio.get(), sample)
+                self.assertTrue(all(rows == [foreign] for rows in positions.values()))
+                offline = app.error_logs.page()["entries"]
+                self.assertEqual(len(offline), 3)
+                self.assertTrue(all(row["profile_id"] == profiles["Offline"]["id"] for row in offline))
+                self.assertTrue(all("Could not connect" in row["message"] for row in offline))
+                app.error_logs.clear()
+
+                order_count = len(sent)
+                body = {"id": uuid4().hex, "net_target": 0.01}
+                sample = app.submit_manual_sample(body)
+                self.assertEqual({row["id"] for row in sample["accounts"] if row["status"] == "BELOW_MINIMUM"}, selected)
+                self.assertEqual(len(sent), order_count)
+                self.assertEqual(app.submit_manual_sample(body), sample)
+                entries = app.error_logs.page()["entries"]
+                below_minimum = [entry for entry in entries if entry["message"].startswith("Below minimum lot")]
+                self.assertCountEqual([entry["profile_id"] for entry in below_minimum], selected)
+                self.assertEqual(len(entries), 3)
+                for entry in below_minimum:
+                    self.assertEqual((entry["source"], entry["symbol"]), ("Manual portfolio sample", "US100.cash"))
+                    self.assertEqual(entry["message"], "Below minimum lot · The target is smaller than the MT5 minimum lot.")
 
     def test_backend_replay_and_write_protection(self):
         path = "/api/replay/demo"

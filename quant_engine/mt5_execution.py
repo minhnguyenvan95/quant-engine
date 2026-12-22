@@ -24,7 +24,8 @@ def portfolio_order_comment(intent_id, allocations):
     members = sorted(allocations)
     tag = (portfolio_tag(members[0]) if len(members) == 1
            else "M" + sha256("\0".join(members).encode()).hexdigest()[:7].upper())
-    return f"QE-{tag}-{intent_id[:18]}"
+    # MetaTrader5 5.0.6231 rejects trade comments over 29 characters.
+    return f"QE-{tag}-{intent_id[:17]}"
 
 
 def trade_comment(intent_id, request):
@@ -47,6 +48,14 @@ def broker_permissions(account):
         account.get("broker_trade_mode") == "real" and account.get("account_mode") in {"netting", "hedging"}
         and all(account.get(key) is True for key in ("trade_allowed", "trade_expert", "terminal_trade_allowed"))
     )
+
+
+def opposite_signal_reason(position_sides, target):
+    if target > 0 and 1 in position_sides:
+        return "An open SELL position blocks a new BUY position."
+    if target < 0 and 0 in position_sides:
+        return "An open BUY position blocks a new SELL position."
+    return None
 
 
 def _require_permissions(reader, api):
@@ -153,6 +162,13 @@ def _check_portfolio_book(api, intent):
                     for row in positions) if positions is not None else None
     if pending is None or pending or actual != [tuple(row) for row in intent["expected_positions"]]:
         raise TradeBlocked("Positions or pending orders changed before sending.")
+    if intent["action"] in ("buy", "sell"):
+        portfolio_position_ids = intent.get("portfolio_position_ids")
+        sides = {row.type for row in positions
+                 if portfolio_position_ids is None or str(row.identifier) in portfolio_position_ids}
+        reason = opposite_signal_reason(sides, 1 if intent["action"] == "buy" else -1)
+        if reason:
+            raise TradeBlocked(reason)
     return positions
 
 
@@ -167,26 +183,36 @@ def _check_portfolio_size(reader, api, account, intent, positions):
     instrument = Instrument(info.trade_contract_size, info.volume_min, info.volume_step, info.volume_max)
     target = instrument.target_lots(Decimal(intent["target_notional"]), tick.ask)
     buying = intent["action"] == "buy"
-    if any(row.type != (api.POSITION_TYPE_BUY if buying else api.POSITION_TYPE_SELL) for row in positions):
+    side = api.POSITION_TYPE_BUY if buying else api.POSITION_TYPE_SELL
+    scope = intent.get("sizing_positions")
+    scoped = positions if scope is None else [row for row in positions if str(row.identifier) in scope]
+    if any(row.type != side for row in scoped):
         raise TradeBlocked("Close the opposite position before increasing portfolio exposure.")
-    ending = sum((_quantity(row.volume) for row in positions), _quantity(intent["volume"]))
+    volume = _quantity(intent["volume"])
+    ending = sum((_quantity(row.volume) for row in scoped), volume)
+    total = sum((_quantity(row.volume) for row in positions if row.type == side), volume)
     limit = Decimal(str(getattr(info, "volume_limit", 0)))
-    if not limit.is_finite() or limit < 0 or (limit and ending > limit):
+    if not limit.is_finite() or limit < 0 or (limit and total > limit):
         raise TradeBlocked("The resulting exposure exceeds the MT5 symbol volume limit.")
     if (target > 0) != buying or ending > abs(target):
         raise TradeBlocked("The current quote no longer supports the order within the portfolio allocation.")
 
 
 def send_market_order(reader: MT5Reader, intent: dict) -> dict:
+    stage = "preflight"
     try:
         with reader._connection() as (api, _):
             account = _require_permissions(reader, api)
             request = _request(reader, api, account, intent)
             if intent["action"] != "cancel":
+                stage = "order_check"
                 check = api.order_check(request)
-                if check is None or check.retcode != 0:
-                    code = getattr(check, "retcode", "unavailable")
-                    raise TradeBlocked(f"MT5 order check failed ({code}). Check the symbol, funds, and trading session.")
+                if check is None:
+                    code, detail = api.last_error()
+                    raise TradeBlocked(f"MT5 order check failed (SDK error {code}). {detail}")
+                if check.retcode != 0:
+                    raise TradeBlocked(f"MT5 order check failed ({check.retcode}). {check.comment}".rstrip())
+            stage = "pre-send validation"
             account = _require_permissions(reader, api)
             expiry = intent.get("protect_until") or intent.get("execution_until")
             if expiry:
@@ -216,9 +242,10 @@ def send_market_order(reader: MT5Reader, intent: dict) -> dict:
                 raise TradeBlocked("The account changed after the order check. Confirm a new order.")
             if expiry and datetime.now(timezone.utc) >= datetime.fromisoformat(expiry):
                 raise TradeBlocked("The execution window closed before sending.")
+            stage = "order_send"
             result = api.order_send(request)
             if result is None:
-                return {"status": "UNKNOWN"}
+                return {"status": "UNKNOWN", "stage": stage, "message": "MT5 returned no order receipt."}
             if result.retcode == api.TRADE_RETCODE_DONE:
                 status = "DONE"
             elif result.retcode == api.TRADE_RETCODE_DONE_PARTIAL:
@@ -228,9 +255,14 @@ def send_market_order(reader: MT5Reader, intent: dict) -> dict:
                 status = "REJECTED"
             else:
                 status = "UNKNOWN"
-            return {"status": status, "retcode": result.retcode, "order": str(result.order),
-                    "deal": str(result.deal), "volume": result.volume, "price": result.price}
+            response = {"status": status, "retcode": result.retcode, "order": str(result.order),
+                        "deal": str(result.deal), "volume": result.volume, "price": result.price}
+            if status != "DONE":
+                response["stage"] = stage
+                if getattr(result, "comment", None):
+                    response["message"] = result.comment
+            return response
     except TradeBlocked as exc:
-        return {"status": "REJECTED", "message": str(exc)}
+        return {"status": "REJECTED", "stage": stage, "message": str(exc)}
     except MT5Unavailable:
-        return {"status": "UNKNOWN"}
+        return {"status": "UNKNOWN", "stage": stage, "message": "The MT5 connection ended before an order result was verified."}

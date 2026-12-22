@@ -83,12 +83,47 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.assertEqual(self.cycle()["status"], "blocked")
         self.reader.trade.assert_not_called()
 
+    def test_signal_expiring_during_startup_is_logged_without_dispatching_it(self):
+        self.now = self.now.replace(second=35)
+        with patch.object(self.runner, "_calculate", return_value=(-0.5, Instrument(), {"bid": 9999, "ask": 10000})):
+            self.assertEqual(self.cycle()["status"], "calculating")
+            self.runner.pending["a"][1].result(timeout=2)
+            self.now += timedelta(seconds=30)
+            self.snapshot["account"]["observed_at"] = self.now.isoformat()
+            self.assertEqual(self.cycle()["status"], "calculating")
+            self.runner.pending["a"][1].result(timeout=2)
+        self.reader.trade.assert_not_called()
+        entry, = self.runner.error_logs.page()["entries"]
+        self.assertEqual((entry["source"], entry["symbol"]), ("Portfolio signal", "US100.cash"))
+        self.assertIn("expired before an order decision", entry["message"])
+
     def test_target_reduces_the_existing_ticket_before_reversing(self):
         position = {"ticket": "12", "volume": 0.25, "type": 0}
         full = order_for_target([position], Decimal("-0.10"), Instrument())
         partial = order_for_target([position], Decimal("0.13"), Instrument())
         self.assertEqual(full, ("close", Decimal("0.25"), position))
         self.assertEqual(partial, ("close", Decimal("0.12"), position))
+
+    def test_foreign_portfolio_blocks_opening_but_allows_closing_an_owned_ticket(self):
+        book = self.snapshot["positions"]
+        foreign = {"identifier": "82", "ticket": "82", "symbol": "US100.cash", "type": 0,
+                   "volume": 0.04, "magic": MAGIC, "profit": 0, "swap": 0}
+        book.append(foreign)
+        origins = {"82": "foreign-allocation"}
+        with patch("quant_engine.connected_portfolio.portfolio_book", return_value=(origins, {})), patch.object(
+            self.runner, "_calculate", return_value=(-1, Instrument(), {"bid": 9999, "ask": 10000}),
+        ):
+            self.assertEqual(self.cycle()["status"], "calculating")
+            self.runner.pending["a"][1].result(timeout=2)
+            self.assertEqual(self.cycle()["status"], "ignored")
+            self.reader.trade.assert_not_called()
+
+            # A position from the same portfolio can be reduced even with an opposite opening blocked.
+            book.append({**foreign, "identifier": "83", "ticket": "83"})
+            origins["83"] = "allocation"
+            self.assertEqual(self.cycle()["order_status"], "DONE")
+        sent = self.reader.trade.call_args.args[0]
+        self.assertEqual((sent["action"], sent["ticket"], sent["allocation_id"]), ("close", "83", "allocation"))
 
     def test_minimum_lot_uses_exact_partial_close_when_another_ticket_allows_it(self):
         older = {"ticket": "12", "volume": 0.15, "type": 0}
@@ -154,6 +189,9 @@ class ConnectedPortfolioTests(unittest.TestCase):
             sent = self.reader.trade.call_args.args[0]
             self.assertEqual((sent["action"], Decimal(sent["volume"])), (action, Decimal(volume)))
             self.assertFalse(journal.reconcile("a", self.snapshot)["current"])
+            event = next(row for row in journal.error_logs.page()["entries"] if row["source"] == "MT5 reconciliation")
+            self.assertIn("No matching deal is visible", event["message"])
+            self.assertIn(sent["id"], event["message"])
             return sent
 
         def fill(sent, order, volume, opening, *, profit=0, commission=0):
@@ -274,7 +312,7 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.assertEqual(sent["allocation_deltas"], {"allocation": "0.4000000000"})
         self.assertEqual(sent["portfolio_tags"], {"allocation": portfolio_tag("allocation")})
         self.assertTrue(sent["broker_comment"].startswith(f"QE-{portfolio_tag('allocation')}-"))
-        self.assertLessEqual(len(sent["broker_comment"]), 31)
+        self.assertLessEqual(len(sent["broker_comment"]), 29)
         self.assertEqual(Decimal(stats["allocations"]["allocation"]["effective_capital"]), Decimal("8000"))
         self.assertEqual(Decimal(stats["allocations"]["other"]["effective_capital"]), Decimal("12500"))
         self.assertEqual(Decimal(stats["allocations"]["other"]["held_lots"]), Decimal("-0.20"))
@@ -317,6 +355,40 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.assertEqual(Decimal(result["allocations"]["other"]["held_lots"]), Decimal("-0.40"))
         self.reader.trade.assert_not_called()
 
+    def test_shared_signal_cannot_open_against_another_members_broker_position(self):
+        other = self.runner.registry.register(BUNDLED_PATH.read_bytes() + b"\n# Shared ownership fixture\n")
+        self.profile["allocations"][0]["initial_budget"] = "10000"
+        self.profile["allocations"].append({"enabled": True, "allocation_id": "other", "initial_budget": "10000",
+                                             "sha256": other["sha256"]})
+        self.snapshot["positions"].append({
+            "identifier": "82", "ticket": "82", "symbol": "US100.cash", "type": 0, "volume": 0.40,
+            "magic": MAGIC, "price_open": 10000, "profit": 0, "swap": 0,
+        })
+        quote = {"bid": 9999, "ask": 10000}
+        with patch("quant_engine.connected_portfolio.portfolio_book", return_value=({"82": "allocation"}, {})):
+            with patch.object(self.runner, "_calculate_many", return_value=(
+                {"allocation": 0.4, "other": -0.4}, Instrument(), quote,
+            )):
+                self.assertEqual(self.cycle()["status"], "calculating")
+                self.runner.pending["a"][1].result(timeout=2)
+                result = self.cycle()
+            self.assertEqual(result["status"], "ignored")
+            self.assertEqual(Decimal(result["allocations"]["other"]["target_lots"]), Decimal(0))
+            self.assertEqual(Decimal(result["allocations"]["allocation"]["held_lots"]), Decimal("0.40"))
+            self.reader.trade.assert_not_called()
+
+            self.now += timedelta(minutes=1)
+            self.snapshot["account"]["observed_at"] = self.now.isoformat()
+            with patch.object(self.runner, "_calculate_many", return_value=(
+                {"allocation": -0.4, "other": -0.4}, Instrument(), quote,
+            )):
+                self.assertEqual(self.cycle()["status"], "calculating")
+                self.runner.pending["a"][1].result(timeout=2)
+                self.assertEqual(self.cycle()["order_status"], "DONE")
+        sent = self.reader.trade.call_args.args[0]
+        self.assertEqual((sent["action"], sent["ticket"]), ("close", "82"))
+        self.assertEqual(sent["allocation_deltas"], {"allocation": "-0.4000000000"})
+
     def test_combined_mt5_order_uses_a_group_tag_and_preserves_each_portfolio_tag(self):
         other = self.runner.registry.register(BUNDLED_PATH.read_bytes() + b"\n# Group order fixture\n")
         self.profile["allocations"].append({"enabled": True, "allocation_id": "other", "initial_budget": "8000",
@@ -332,7 +404,7 @@ class ConnectedPortfolioTests(unittest.TestCase):
         self.assertEqual(Decimal(sent["volume"]), Decimal("0.50"))
         self.assertEqual(sent["allocation_deltas"], {"allocation": "0.3000000000", "other": "0.2000000000"})
         self.assertEqual(sent["portfolio_tags"], {key: portfolio_tag(key) for key in ("allocation", "other")})
-        self.assertRegex(sent["broker_comment"], r"^QE-M[0-9A-F]{7}-[0-9a-f]{18}$")
+        self.assertRegex(sent["broker_comment"], r"^QE-M[0-9A-F]{7}-[0-9a-f]{17}$")
 
     def test_live_feed_rejects_broker_corrections_and_missing_completed_minutes(self):
         stamp = pd.Timestamp("2026-12-18T18:04Z")

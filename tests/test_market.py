@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +10,8 @@ from unittest.mock import Mock, patch
 import pandas as pd
 
 import trading_portfolio as alpha
+from quant_engine.artifacts import BUNDLED_PATH
+from quant_engine.frozen_signals import load_frozen_signals
 from quant_engine.market import validate_m1
 from quant_engine.mt5_adapter import MT5HistoryMissing, MT5HistoryUnavailable, MT5Profile, MT5Reader, MT5Unavailable
 from quant_engine.mt5_worker import ProcessMT5Reader, _handle, _lease
@@ -223,6 +226,33 @@ class MarketTests(unittest.TestCase):
         expected = alpha.replay(self.bars, initial_equity=20_000, close_at_end=True)
         pd.testing.assert_frame_equal(actual.equity_curve.drop(columns="drawdown"), expected)
         self.assertEqual(actual.summary["final_equity"], expected.equity.iloc[-1])
+
+    def test_historical_simulator_exits_before_the_friday_close(self):
+        friday = pd.date_range("2026-11-27 16:00Z", "2026-11-27 17:59Z", freq="min")
+        cutoff = pd.Timestamp("2026-11-27 17:30Z")
+        reopen = pd.date_range("2026-11-29 23:00Z", periods=5, freq="min")
+        index = friday.drop(cutoff).append(reopen)
+        bars = pd.DataFrame(1., index=index, columns=alpha.FIELDS)
+        bars.loc[:, ["open", "high", "low", "close"]] = 100.
+        bars.loc[reopen, ["open", "high", "low", "close"]] = 150.
+        bundled = load_frozen_signals(BUNDLED_PATH.read_bytes())
+        strategy = replace(bundled, plan={**bundled.plan, "run_ids": [], "weights": []})
+
+        result = simulate_history(bars, 20_000, strategy=strategy, close_at_end=False)
+        curve = result.equity_curve
+        exit_open = pd.Timestamp("2026-11-27 17:29Z")
+        self.assertGreater(curve.at[pd.Timestamp("2026-11-27 17:28Z"), "exposure"], 0.)
+        self.assertGreater(curve.at[exit_open, "trading_cost"], 0.)
+        self.assertTrue(curve.loc[exit_open:friday[-1], ["net_target", "gross_target", "exposure"]].eq(0.).all().all())
+        self.assertEqual(curve.at[reopen[0], "marked_equity"], curve.at[friday[-1], "equity"])
+        self.assertEqual(curve.at[reopen[0], "financing"], 0.)
+        self.assertGreater(curve.at[reopen[0], "exposure"], 0.)
+
+        # A Friday-only export includes the exact cutoff and still must exit.
+        friday_bars = bars.reindex(friday).ffill()
+        tail = simulate_history(friday_bars, 20_000, strategy=strategy, close_at_end=False).equity_curve
+        self.assertGreater(tail.loc[exit_open, "exposure"], 0.)
+        self.assertTrue(tail.loc[cutoff:, "exposure"].eq(0.).all())
 
 
 class MT5WorkerTests(unittest.TestCase):

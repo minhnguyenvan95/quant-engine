@@ -46,6 +46,23 @@ class MT5ExecutionTests(unittest.TestCase):
         self.assertEqual(self.api.order_send.call_args.args[0]["position"], 23)
         self.assertEqual(self.api.order_send.call_args.args[0]["type"], self.api.ORDER_TYPE_SELL)
 
+    def test_order_check_failure_reports_sdk_error_without_sending(self):
+        self.api.order_check.return_value = None
+        self.api.last_error.return_value = (-2, 'Invalid "comment" argument')
+        outcome = send_market_order(self.reader, self.intent)
+        self.assertEqual(outcome["status"], "REJECTED")
+        self.assertEqual(outcome["stage"], "order_check")
+        self.assertIn('SDK error -2). Invalid "comment" argument', outcome["message"])
+        self.api.order_send.assert_not_called()
+
+    def test_order_check_rejection_reports_broker_comment_without_sending(self):
+        self.api.order_check.return_value = SimpleNamespace(retcode=10019, comment="No money")
+        outcome = send_market_order(self.reader, self.intent)
+        self.assertEqual(outcome["status"], "REJECTED")
+        self.assertIn("(10019). No money", outcome["message"])
+        self.api.last_error.assert_not_called()
+        self.api.order_send.assert_not_called()
+
     def test_autonomous_partial_close_uses_ticket_and_preserves_a_legal_residual(self):
         position = SimpleNamespace(ticket=23, identifier=15, symbol="US100.cash", volume=.25, type=0, magic=MAGIC)
         self.api.positions_get.return_value = (position,)
@@ -88,6 +105,31 @@ class MT5ExecutionTests(unittest.TestCase):
         self.api.terminal_info.return_value.tradeapi_disabled = True
         self.assertEqual(send_market_order(self.reader, self.intent)["status"], "REJECTED")
         self.api.order_send.assert_not_called()
+
+    def test_scoped_open_checks_its_target_and_the_total_broker_volume(self):
+        foreign = SimpleNamespace(identifier=23, type=1, volume=.01, magic=0)
+        self.api.positions_get.return_value = (foreign,)
+        self.api.orders_get.return_value = ()
+        self.api.order_check.return_value.equity = 980
+        info = self.api.symbol_info.return_value
+        info.trade_contract_size = 1
+        info.volume_limit = .01
+        intent = {
+            **self.intent, "execution_until": self.intent["risk_expires_at"], "sizing_positions": [],
+            "expected_positions": [["23", "0.01", 1, 0]], "portfolio_position_ids": [],
+            "target_notional": "201",
+            "contract_size": "1", "capital_commitment": "990",
+        }
+        self.assertEqual(send_market_order(self.reader, intent)["status"], "DONE")
+        rejected = send_market_order(self.reader, {**intent, "portfolio_position_ids": ["23"]})
+        self.assertEqual(rejected["status"], "REJECTED")
+        self.assertIn("SELL position blocks a new BUY position", rejected["message"])
+        foreign.type = 0
+        intent["expected_positions"] = [["23", "0.01", 0, 0]]
+        rejected = send_market_order(self.reader, intent)
+        self.assertEqual(rejected["status"], "REJECTED")
+        self.assertIn("volume limit", rejected["message"])
+        self.api.order_send.assert_called_once()
 
     def test_protective_close_rechecks_ownership_after_order_check(self):
         position = SimpleNamespace(ticket=23, identifier=15, symbol="US100.cash", volume=.01, type=0, magic=MAGIC)

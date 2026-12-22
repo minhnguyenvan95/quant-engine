@@ -3,8 +3,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from quant_engine.connected_risk import ConnectedDailyRisk
+from quant_engine.connected_risk import ConnectedDailyRisk, observed_opening_positions
 from quant_engine.live_readiness import POLICY_VERSION
+from quant_engine.mt5_clock import FTMO_MARKET_CLOCK
 
 
 class ConnectedDailyRiskTests(unittest.TestCase):
@@ -92,6 +93,40 @@ class ConnectedDailyRiskTests(unittest.TestCase):
                                deal_time_basis="utc_or_ftmo_server", risk_history_to_utc=horizon.isoformat())
         verified = self.risk.evaluate(self.profile, midday, now=self.now)
         self.assertEqual(verified["net_realized"], -100)
+
+    def test_verified_ftmo_clock_classifies_deals_on_each_side_of_prague_reset(self):
+        self.profile["mappings"] = {"US100": {"feed_verified": True, "market_clock": FTMO_MARKET_CLOCK}}
+        for month, reset_hour, platform_offset in ((7, 22, 3), (12, 23, 2)):
+            with self.subTest(month=month):
+                opened = datetime(2026, month, 17, reset_hour, tzinfo=timezone.utc)
+                observed = opened + timedelta(minutes=46)
+                platform_reset = opened + timedelta(hours=platform_offset)
+                deals = [
+                    {**self.deal(1, -30, at=platform_reset - timedelta(minutes=1)), "entry": 0, "position_id": "1"},
+                    {**self.deal(2, -100, at=platform_reset), "entry": 0, "position_id": "2"},
+                    {**self.deal(3, -20, at=platform_reset + timedelta(minutes=45)), "entry": 1, "position_id": "2"},
+                ]
+                snapshot = self.snapshot(
+                    99880, 0, deals, now=observed, deal_time_basis="utc_or_ftmo_server",
+                    risk_history_to_utc=(observed + timedelta(hours=3)).isoformat(),
+                )
+                result = self.risk.evaluate(self.profile, snapshot, now=observed)
+                self.assertEqual(result["phase"], "active")
+                self.assertEqual(result["opening_balance"], 100000)
+                self.assertEqual(result["net_realized"], -120)
+                self.assertEqual(observed_opening_positions(snapshot, opened, profile=self.profile), 1)
+
+    def test_verified_ftmo_clock_accepts_a_repeated_label_within_one_risk_day(self):
+        self.profile["mappings"] = {"US100": {"feed_verified": True, "market_clock": FTMO_MARKET_CLOCK}}
+        observed = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+        repeated_label = datetime(2026, 11, 1, 8, 30, tzinfo=timezone.utc)
+        snapshot = self.snapshot(
+            99900, 0, [self.deal(1, -100, at=repeated_label)], now=observed,
+            deal_time_basis="utc_or_ftmo_server", risk_history_to_utc=(observed + timedelta(hours=3)).isoformat(),
+        )
+        result = self.risk.evaluate(self.profile, snapshot, now=observed)
+        self.assertEqual(result["phase"], "active")
+        self.assertEqual(result["net_realized"], -100)
 
     def test_prague_midnight_uses_summer_and_winter_offsets(self):
         for month, hour in ((2, 23), (7, 22)):

@@ -8,11 +8,13 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from .live_readiness import ftmo_equity_floors, verified_ftmo_policy
+from .mt5_clock import FTMO_MARKET_CLOCK, utc_from_label
 
 PRAGUE = ZoneInfo("Europe/Prague")
 # MT5 Buy, Sell, commissions, dividends and tax. Other nontrade postings need evidence.
 _TRADING_DEAL_TYPES = frozenset({0, 1, 7, 8, 9, 10, 11, 15, 16, 17})
 _CASH_LABELS = {"deposit": 1, "withdrawal": -1}
+_DEAL_TIME_BASES = ("utc", "utc_or_ftmo_server", FTMO_MARKET_CLOCK)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS connected_daily_risk (
     server TEXT NOT NULL,
@@ -82,10 +84,27 @@ def _deal_time(deal: dict) -> datetime:
         raise _Unverified("invalid_deal_time", "A deal has an invalid timestamp.") from exc
 
 
+def _deal_time_basis(profile, snapshot):
+    basis = snapshot.get("deal_time_basis")
+    if basis == "utc_or_ftmo_server":
+        mapping = profile.get("mappings", {}).get("US100", {})
+        if mapping.get("feed_verified") is True and mapping.get("market_clock") == FTMO_MARKET_CLOCK:
+            return FTMO_MARKET_CLOCK
+    return basis
+
+
 def _in_day(deal: dict, open_at: datetime, observed_at: datetime, basis: str) -> bool:
     raw = _deal_time(deal)
-    offsets = (0,) if basis == "utc" else (0, 2, 3)
-    possible = [raw - timedelta(hours=offset) for offset in offsets]
+    if basis == FTMO_MARKET_CLOCK:
+        try:
+            possible = (utc_from_label(raw, basis),)
+        except ValueError:
+            # Around a clock change, the risk day may still be clear for both offsets.
+            possible = (raw - timedelta(hours=2), raw - timedelta(hours=3))
+    elif basis == "utc":
+        possible = (raw,)
+    else:
+        possible = tuple(raw - timedelta(hours=offset) for offset in (0, 2, 3))
     dispositions = {stamp >= open_at for stamp in possible if stamp <= observed_at}
     if len(dispositions) != 1:
         raise _Unverified(
@@ -95,10 +114,10 @@ def _in_day(deal: dict, open_at: datetime, observed_at: datetime, basis: str) ->
     return dispositions.pop()
 
 
-def observed_opening_positions(snapshot, open_at):
+def observed_opening_positions(snapshot, open_at, *, profile=None):
     """Count distinct opening position IDs in a usable history snapshot."""
-    basis = snapshot.get("deal_time_basis")
-    if not snapshot.get("history_complete") or basis not in {"utc", "utc_or_ftmo_server"}:
+    basis = _deal_time_basis(profile or {}, snapshot)
+    if not snapshot.get("history_complete") or basis not in _DEAL_TIME_BASES:
         return None
     try:
         observed = _utc(snapshot["account"]["observed_at"])
@@ -157,10 +176,10 @@ def _observation(profile: dict, snapshot: dict, now: datetime, opened: datetime)
         or type(digits) is not int or not 0 <= digits <= 8 or not account.get("currency")
     ):
         raise _Unverified("identity_mismatch", "The MT5 account identity or currency does not match the profile.")
-    basis = snapshot.get("deal_time_basis")
-    if basis not in ("utc", "utc_or_ftmo_server"):
+    basis = _deal_time_basis(profile, snapshot)
+    if basis not in _DEAL_TIME_BASES:
         raise _Unverified("history_clock_unverified", "The time zone for MT5 history is unverified.")
-    latest_history_time = observed + timedelta(hours=3 if basis == "utc_or_ftmo_server" else 0)
+    latest_history_time = observed if basis == "utc" else observed + timedelta(hours=3)
     start = _utc(snapshot.get("history_from_utc"))
     end = _utc(snapshot.get("risk_history_to_utc") or snapshot.get("history_to_utc"))
     deals = snapshot.get("deals")

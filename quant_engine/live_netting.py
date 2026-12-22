@@ -180,15 +180,16 @@ def allocated_capital(profile, snapshot, book, owned, mark, contract):
             Decimal(commitment).scaleb(-digits))
 
 
-def net_targets(notionals, mark, instrument):
+def net_targets(notionals, mark, instrument, *, retained=None):
+    retained = retained or {}
     unit = mark * decimal(instrument.contract_size)
     targets = {key: (amount / unit).quantize(LOT_QUANTUM, rounding=ROUND_DOWN)
                for key, amount in notionals.items()}
-    raw = sum(targets.values(), ZERO)
+    raw = sum(targets.values(), ZERO) + sum(retained.values(), ZERO)
     desired = instrument.executable_target(raw)
     adjustment, remainder = external_fill({key: -value for key, value in targets.items()}, desired - raw)
     if remainder:
         raise TradeBlocked("The broker lot step could not be allocated to the shared portfolio target.")
     for key, delta in adjustment.items():
         targets[key] += delta
-    return desired, targets
+    return desired, {**targets, **retained}
